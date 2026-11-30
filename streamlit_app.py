@@ -6,6 +6,8 @@ import base64
 import calendar
 from datetime import datetime, date
 import urllib.parse
+import gspread
+from google.oauth2.service_account import Credentials
 
 try:
     from streamlit_sortables import sort_items
@@ -117,9 +119,81 @@ DEFAULT_STATE = {
 }
 
 # ==============================================================================
-# PERSISTÊNCIA LOCAL
+# PERSISTÊNCIA NA NUVEM (GOOGLE SHEETS) + FALLBACK LOCAL
 # ==============================================================================
+GSHEETS_SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive"
+]
+
+@st.cache_resource
+def get_gsheet_worksheet():
+    """Conecta à aba Dados_Sistema do Google Sheets usando os Secrets do Streamlit."""
+    try:
+        if "GCP_JSON" not in st.secrets or "SPREADSHEET_URL" not in st.secrets:
+            return None
+        creds_dict = json.loads(st.secrets["GCP_JSON"])
+        creds = Credentials.from_service_account_info(creds_dict, scopes=GSHEETS_SCOPES)
+        client = gspread.authorize(creds)
+        sheet = client.open_by_url(st.secrets["SPREADSHEET_URL"])
+        try:
+            ws = sheet.worksheet("Dados_Sistema")
+        except gspread.WorksheetNotFound:
+            ws = sheet.add_worksheet(title="Dados_Sistema", rows=100, cols=2)
+        return ws
+    except Exception:
+        return None
+
+def save_data(data_override=None):
+    payload = data_override if data_override is not None else st.session_state.db
+    raw_str = json.dumps(payload, ensure_ascii=False)
+
+    # 1. Salva no Google Sheets em blocos de 40.000 caracteres (evita estourar limite de 50 mil por célula)
+    ws = get_gsheet_worksheet()
+    if ws is not None:
+        try:
+            chunk_size = 40000
+            chunks = [raw_str[i:i + chunk_size] for i in range(0, len(raw_str), chunk_size)]
+            timestamp = f"Última atualização: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}"
+            rows_to_write = [[timestamp]] + [[c] for c in chunks]
+            ws.clear()
+            ws.update(range_name=f"A1:A{len(rows_to_write)}", values=rows_to_write)
+            st.session_state.storage_mode = "☁️ Google Sheets Conectado"
+            return
+        except Exception as e:
+            st.error(f"Erro ao gravar no Google Sheets: {e}")
+
+    # 2. Fallback local (usado apenas se rodar fora do Streamlit Cloud sem Secrets)
+    st.session_state.storage_mode = "💾 Modo Local (Temporário)"
+    try:
+        with open(DATA_FILE, "w", encoding="utf-8") as f:
+            f.write(raw_str)
+    except Exception as e:
+        st.warning(f"Aviso ao gravar arquivo local: {e}")
+
 def load_data():
+    # 1. Tenta carregar do Google Sheets
+    ws = get_gsheet_worksheet()
+    if ws is not None:
+        try:
+            col_values = ws.col_values(1)
+            if len(col_values) >= 2:
+                raw_json = "".join(col_values[1:])
+                loaded = json.loads(raw_json)
+                merged = json.loads(json.dumps(DEFAULT_STATE))
+                merged.update(loaded)
+                st.session_state.storage_mode = "☁️ Google Sheets Conectado"
+                return merged
+            else:
+                # Planilha vazia na primeira execução: popula com os dados iniciais
+                initial = json.loads(json.dumps(DEFAULT_STATE))
+                save_data(initial)
+                return initial
+        except Exception as e:
+            st.warning(f"Falha ao ler do Google Sheets (usando modo local): {e}")
+
+    # 2. Fallback local
+    st.session_state.storage_mode = "💾 Modo Local (Temporário)"
     if os.path.exists(DATA_FILE):
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
@@ -130,13 +204,6 @@ def load_data():
         except Exception:
             pass
     return json.loads(json.dumps(DEFAULT_STATE))
-
-def save_data():
-    try:
-        with open(DATA_FILE, "w", encoding="utf-8") as f:
-            json.dump(st.session_state.db, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        st.warning(f"Aviso ao gravar dados: {e}")
 
 if "db" not in st.session_state:
     st.session_state.db = load_data()
@@ -150,7 +217,24 @@ db = st.session_state.db
 # ==============================================================================
 st.markdown("""
 <style>
-  .block-container { padding-top: 0.9rem !important; padding-bottom: 2rem !important; max-width: 1650px !important; }
+  /* Remove completamente a barra superior padrão do Streamlit */
+  header[data-testid="stHeader"],
+  [data-testid="stToolbar"],
+  [data-testid="stDecoration"],
+  [data-testid="stStatusWidget"],
+  #MainMenu,
+  footer {
+    display: none !important;
+    visibility: hidden !important;
+    height: 0 !important;
+  }
+
+  .block-container {
+    padding-top: 1.2rem !important;
+    padding-bottom: 2rem !important;
+    max-width: 1650px !important;
+  }
+
   .gcm-header-card {
     background: linear-gradient(90deg, #060d1a 0%, #0a1628 60%, #0f2342 100%);
     color: white;
@@ -160,16 +244,45 @@ st.markdown("""
     box-shadow: 0 4px 14px rgba(0,0,0,0.16);
     margin-bottom: 8px;
   }
-  .gcm-table-wrap { overflow-x: auto; border: 1px solid #cbd5e1; border-radius: 12px; background: white; }
-  .gcm-table { width: 100%; border-collapse: collapse; font-family: 'Segoe UI', Arial, sans-serif; font-size: 12px; }
-  .gcm-table th { background: #0a1628; color: white; padding: 10px; border: 1px solid #1e293b; text-align: left; vertical-align: top; }
-  .gcm-table td { padding: 7px; border: 1px solid #e2e8f0; vertical-align: top; }
-  .chip-diurno { background: #fffbeb; border: 1px solid #fde68a; border-radius: 7px; padding: 5px 7px; margin-bottom: 4px; }
-  .chip-noturno { background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 7px; padding: 5px 7px; margin-bottom: 4px; }
-  .badge-crit-alto { background: #dc2626; color: white; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 800; }
-  .badge-crit-mod { background: #f59e0b; color: #0f172a; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 800; }
-  .badge-crit-leve { background: #16a34a; color: white; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 800; }
-  .alert-box-sm { background: #fef2f2; border: 1px solid #fca5a5; color: #991b1b; border-radius: 5px; padding: 3px 6px; font-size: 10px; font-weight: 700; margin-top: 3px; }
+
+  .gcm-table-wrap {
+    overflow-x: auto;
+    border: 1px solid #cbd5e1;
+    border-radius: 12px;
+    background: #ffffff;
+    color: #0f172a !important;
+  }
+
+  .gcm-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: 'Segoe UI', Arial, sans-serif;
+    font-size: 12px;
+    color: #0f172a !important;
+  }
+
+  .gcm-table th {
+    background: #0a1628;
+    color: #ffffff !important;
+    padding: 10px;
+    border: 1px solid #1e293b;
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .gcm-table td {
+    padding: 7px;
+    border: 1px solid #e2e8f0;
+    vertical-align: top;
+    color: #0f172a !important;
+  }
+
+  .chip-diurno { background: #fffbeb; border: 1px solid #fde68a; border-radius: 7px; padding: 5px 7px; margin-bottom: 4px; color: #0f172a !important; }
+  .chip-noturno { background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 7px; padding: 5px 7px; margin-bottom: 4px; color: #0f172a !important; }
+  .badge-crit-alto { background: #dc2626; color: white !important; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 800; }
+  .badge-crit-mod { background: #f59e0b; color: #0f172a !important; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 800; }
+  .badge-crit-leve { background: #16a34a; color: white !important; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 800; }
+  .alert-box-sm { background: #fef2f2; border: 1px solid #fca5a5; color: #991b1b !important; border-radius: 5px; padding: 3px 6px; font-size: 10px; font-weight: 700; margin-top: 3px; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -862,7 +975,7 @@ with tabs[0]:
               {''.join(post_cells)}
             </tr>""")
 
-        st.markdown(f"""
+        tabela_bruta = f"""
         <div class="gcm-table-wrap">
           <table class="gcm-table">
             <thead>
@@ -874,7 +987,10 @@ with tabs[0]:
             </thead>
             <tbody>{"".join(body_rows)}</tbody>
           </table>
-        </div>""", unsafe_allow_html=True)
+        </div>
+        """
+        tabela_limpa = " ".join(linha.strip() for linha in tabela_bruta.splitlines() if linha.strip())
+        st.markdown(tabela_limpa, unsafe_allow_html=True)
     else:
         cols_cards = st.columns(2)
         for idx, d in enumerate(filtered_days):
