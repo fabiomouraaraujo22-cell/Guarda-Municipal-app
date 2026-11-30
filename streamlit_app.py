@@ -65,6 +65,8 @@ FIXED_ONLY_POST_CATEGORIES = {
     "GPE",
 }
 
+TEAM_OPTIONS = ["A definir", "Alfa", "Bravo"]
+SHIFT_OPTIONS = ["A definir", "Diurno", "Noturno"]
 CRIT_PRIORITY = {"Alto": 0, "Moderado": 1, "Leve": 2}
 
 # ==============================================================================
@@ -164,7 +166,7 @@ DEFAULT_STATE = {
 }
 
 # ==============================================================================
-# NORMALIZAÇÃO DE DADOS (COMPATIBILIDADE ENTRE VERSÕES NO GOOGLE SHEETS)
+# NORMALIZAÇÃO DE DADOS
 # ==============================================================================
 def get_agent_fixed_role(agent_dict):
     role = agent_dict.get("fixedRole")
@@ -187,6 +189,11 @@ def normalize_db(data):
         role = get_agent_fixed_role(s)
         s["fixedRole"] = role
         s["fixedTraffic"] = (role == "Fixo Trânsito")
+        s.setdefault("team", "A definir")
+        s.setdefault("shift", "A definir")
+        s.setdefault("postId", "")
+        s.setdefault("hours", "07:00 às 19:00" if s["shift"] == "Diurno" else ("19:00 às 07:00" if s["shift"] == "Noturno" else "A definir"))
+        s.setdefault("lunch", "12:00 às 13:00" if s["shift"] == "Diurno" else ("23:00 às 00:00" if s["shift"] == "Noturno" else "A definir"))
         s.setdefault("isDriver", False)
         s.setdefault("cnhCategory", "Não dirige")
         s.setdefault("vehicleSkill", "Nenhum")
@@ -200,58 +207,121 @@ def normalize_db(data):
     return data
 
 # ==============================================================================
-# PERSISTÊNCIA NA NUVEM (GOOGLE SHEETS) + FALLBACK LOCAL
+# PERSISTÊNCIA NA NUVEM (GOOGLE SHEETS) COM DIAGNÓSTICO REAL + FALLBACK LOCAL
 # ==============================================================================
 GSHEETS_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive"
 ]
 
-@st.cache_resource
-def get_gsheet_worksheet():
-    """Conecta à aba Dados_Sistema do Google Sheets usando os Secrets do Streamlit."""
+def _read_secrets_config():
+    """Lê SPREADSHEET_URL e credenciais (aceita GCP_JSON ou tabela [gcp_service_account])."""
     try:
-        if "GCP_JSON" not in st.secrets or "SPREADSHEET_URL" not in st.secrets:
-            return None
-        creds_dict = json.loads(st.secrets["GCP_JSON"])
+        secrets_keys = list(st.secrets.keys())
+    except Exception as e:
+        return None, None, f"Streamlit Secrets não configurado ou inválido ({e})."
+
+    url = None
+    for k in ("SPREADSHEET_URL", "spreadsheet_url"):
+        if k in st.secrets and str(st.secrets[k]).strip():
+            url = str(st.secrets[k]).strip()
+            break
+    if not url:
+        return None, None, "Falta a chave SPREADSHEET_URL nos Secrets do Streamlit."
+
+    creds_dict = None
+    if "GCP_JSON" in st.secrets:
+        raw_val = st.secrets["GCP_JSON"]
+        if isinstance(raw_val, dict):
+            creds_dict = dict(raw_val)
+        else:
+            raw_str = str(raw_val).strip()
+            try:
+                creds_dict = json.loads(raw_str, strict=False)
+            except Exception as e:
+                return url, None, f"Erro de formato JSON em GCP_JSON nos Secrets: {e}"
+    elif "gcp_service_account" in st.secrets:
+        creds_dict = dict(st.secrets["gcp_service_account"])
+    else:
+        return url, None, f"Falta a chave GCP_JSON (ou [gcp_service_account]) nos Secrets. Chaves atuais: {secrets_keys}"
+
+    if "private_key" in creds_dict and isinstance(creds_dict["private_key"], str):
+        creds_dict["private_key"] = creds_dict["private_key"].replace("\\n", "\n")
+
+    return url, creds_dict, None
+
+def get_gsheet_worksheet(force_reconnect=False):
+    """Obtém a aba Dados_Sistema sem cachear falhas e registra o diagnóstico exato."""
+    if not force_reconnect and st.session_state.get("_gsheet_ws") is not None:
+        return st.session_state["_gsheet_ws"]
+
+    url, creds_dict, err = _read_secrets_config()
+    if err:
+        st.session_state["gsheet_error"] = err
+        st.session_state["_gsheet_ws"] = None
+        return None
+
+    try:
         creds = Credentials.from_service_account_info(creds_dict, scopes=GSHEETS_SCOPES)
         client = gspread.authorize(creds)
-        sheet = client.open_by_url(st.secrets["SPREADSHEET_URL"])
+        sheet = client.open_by_url(url)
         try:
             ws = sheet.worksheet("Dados_Sistema")
         except gspread.WorksheetNotFound:
             ws = sheet.add_worksheet(title="Dados_Sistema", rows=100, cols=2)
+        st.session_state["_gsheet_ws"] = ws
+        st.session_state["gsheet_error"] = ""
+        st.session_state["gsheet_email"] = creds_dict.get("client_email", "")
         return ws
-    except Exception:
+    except Exception as e:
+        client_email = creds_dict.get("client_email", "e-mail do robô") if isinstance(creds_dict, dict) else "e-mail do robô"
+        st.session_state["_gsheet_ws"] = None
+        st.session_state["gsheet_email"] = client_email
+        st.session_state["gsheet_error"] = (
+            f"{type(e).__name__}: {e}. "
+            f"Verifique se a planilha foi compartilhada como EDITOR com {client_email} "
+            f"e se Google Sheets API + Google Drive API estão ativadas."
+        )
         return None
 
-def save_data(data_override=None):
+def save_data(data_override=None, force_reconnect=False):
     payload = data_override if data_override is not None else st.session_state.db
     raw_str = json.dumps(payload, ensure_ascii=False)
 
-    ws = get_gsheet_worksheet()
+    # 1. Tenta gravar no Google Sheets
+    ws = get_gsheet_worksheet(force_reconnect=force_reconnect)
     if ws is not None:
         try:
             chunk_size = 40000
             chunks = [raw_str[i:i + chunk_size] for i in range(0, len(raw_str), chunk_size)]
             timestamp = f"Última atualização: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}"
             rows_to_write = [[timestamp]] + [[c] for c in chunks]
+            rng = f"A1:A{len(rows_to_write)}"
             ws.clear()
-            ws.update(range_name=f"A1:A{len(rows_to_write)}", values=rows_to_write)
+            try:
+                ws.update(values=rows_to_write, range_name=rng)
+            except TypeError:
+                ws.update(rng, rows_to_write)
             st.session_state.storage_mode = "☁️ Google Sheets Conectado"
-            return
+            st.session_state["gsheet_error"] = ""
+            st.session_state["last_sync_time"] = datetime.now().strftime("%H:%M:%S")
+            return True
         except Exception as e:
-            st.error(f"Erro ao gravar no Google Sheets: {e}")
+            st.session_state["_gsheet_ws"] = None
+            st.session_state["gsheet_error"] = f"Erro ao gravar no Sheets ({type(e).__name__}): {e}"
+            st.error(f"Falha ao gravar no Google Sheets: {e}")
 
-    st.session_state.storage_mode = "💾 Modo Local (Temporário)"
+    # 2. Fallback local
+    st.session_state.storage_mode = "⚠️ Modo Local (Sheets não gravou)"
     try:
         with open(DATA_FILE, "w", encoding="utf-8") as f:
             f.write(raw_str)
     except Exception as e:
         st.warning(f"Aviso ao gravar arquivo local: {e}")
+    return False
 
-def load_data():
-    ws = get_gsheet_worksheet()
+def load_data(force_reconnect=False):
+    ws = get_gsheet_worksheet(force_reconnect=force_reconnect)
     if ws is not None:
         try:
             col_values = ws.col_values(1)
@@ -261,15 +331,16 @@ def load_data():
                 merged = json.loads(json.dumps(DEFAULT_STATE))
                 merged.update(loaded)
                 st.session_state.storage_mode = "☁️ Google Sheets Conectado"
+                st.session_state["last_sync_time"] = datetime.now().strftime("%H:%M:%S")
                 return normalize_db(merged)
             else:
                 initial = normalize_db(json.loads(json.dumps(DEFAULT_STATE)))
                 save_data(initial)
                 return initial
         except Exception as e:
-            st.warning(f"Falha ao ler do Google Sheets (usando modo local): {e}")
+            st.session_state["gsheet_error"] = f"Erro ao ler do Sheets ({type(e).__name__}): {e}"
 
-    st.session_state.storage_mode = "💾 Modo Local (Temporário)"
+    st.session_state.storage_mode = "⚠️ Modo Local (Sheets desconectado)"
     if os.path.exists(DATA_FILE):
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
@@ -285,6 +356,8 @@ if "db" not in st.session_state:
     st.session_state.db = load_data()
 if "is_admin" not in st.session_state:
     st.session_state.is_admin = False
+if "active_tab" not in st.session_state:
+    st.session_state.active_tab = "escala"
 
 db = st.session_state.db
 
@@ -305,7 +378,7 @@ st.markdown("""
   }
 
   .block-container {
-    padding-top: 1.2rem !important;
+    padding-top: 1.1rem !important;
     padding-bottom: 2rem !important;
     max-width: 1650px !important;
   }
@@ -439,8 +512,8 @@ def get_slot_agents(date_key, team, post_id, shift):
         enrich_agent_record({
             "id": s["id"],
             "name": s["warName"],
-            "hours": s.get("hours") or ("07:00 às 19:00" if shift == "Diurno" else "19:00 às 07:00"),
-            "lunch": s.get("lunch") or ("12:00 às 13:00" if shift == "Diurno" else "23:00 às 00:00"),
+            "hours": s.get("hours") if s.get("hours") not in ("", "A definir", None) else ("07:00 às 19:00" if shift == "Diurno" else "19:00 às 07:00"),
+            "lunch": s.get("lunch") if s.get("lunch") not in ("", "A definir", None) else ("12:00 às 13:00" if shift == "Diurno" else "23:00 às 00:00"),
             "tag": get_agent_fixed_role(s) if is_agent_fixed(s) else ""
         })
         for s in db["staff"]
@@ -458,11 +531,17 @@ def ensure_slot_override(date_key, team, post_id, shift):
     return db["scheduleOverrides"][slot_key]
 
 def make_slot_entry(staff_obj, shift, tag=""):
+    hrs = staff_obj.get("hours")
+    lnc = staff_obj.get("lunch")
+    if not hrs or hrs == "A definir":
+        hrs = "07:00 às 19:00" if shift == "Diurno" else "19:00 às 07:00"
+    if not lnc or lnc == "A definir":
+        lnc = "12:00 às 13:00" if shift == "Diurno" else "23:00 às 00:00"
     return {
         "id": staff_obj["id"],
         "name": staff_obj["warName"],
-        "hours": staff_obj.get("hours") or ("07:00 às 19:00" if shift == "Diurno" else "19:00 às 07:00"),
-        "lunch": staff_obj.get("lunch") or ("12:00 às 13:00" if shift == "Diurno" else "23:00 às 00:00"),
+        "hours": hrs,
+        "lunch": lnc,
         "tag": tag
     }
 
@@ -477,20 +556,12 @@ def allocate_shift_with_rotation(
     allow_cover_vacated_fixed=False,
     vacated_fixed_post_ids=None
 ):
-    """
-    Distribui o efetivo de um (dia, equipe, turno):
-    1) Mantém agentes fixos (Trânsito, Vídeo Monitoramento, CEOP, Gabinete, Delegacia Justinópolis, GPE, Outro Fixo) nos seus postos.
-    2) Rotaciona obrigatoriamente o restante dos agentes sem repetir o mesmo posto em plantões consecutivos,
-       respeitando motoristas nas viaturas e restrições de saúde (nível Leve).
-    3) Permite repetição apenas em ocasião extrema de falta de efetivo, sinalizando o motivo.
-    """
     vacated_fixed_post_ids = vacated_fixed_post_ids or set()
     avail_posts = [p for p in all_posts if p["availability"] == "Disponível para trabalho"]
     avail_post_map = {p["id"]: p for p in avail_posts}
     assignments = {p["id"]: [] for p in all_posts}
-    assigned_records = {}  # agent_id -> (post_id, repeated_flag)
+    assigned_records = {}
 
-    # 1. Alocar Agentes Fixos nos seus postos/viaturas designados
     fixed_agents = [s for s in active_agents if is_agent_fixed(s)]
     rotative_agents = [s for s in active_agents if not is_agent_fixed(s)]
     occupied_fixed_post_ids = set()
@@ -503,7 +574,6 @@ def allocate_shift_with_rotation(
             occupied_fixed_post_ids.add(pid)
             assigned_records[s["id"]] = (pid, False)
 
-    # 2. Definir postos elegíveis para rodízio
     rotatable_posts = [
         p for p in avail_posts
         if p["id"] not in occupied_fixed_post_ids
@@ -520,13 +590,11 @@ def allocate_shift_with_rotation(
     if not rotatable_posts or not rotative_agents:
         return assignments, {"repeated": 0, "uncovered": [], "drivers_missing": []}
 
-    # 3. Separar efetivo móvel por perfil operacional
     restricted_agents = [s for s in rotative_agents if s.get("healthRestriction", "Sem restrição") != "Sem restrição"]
     unrestricted = [s for s in rotative_agents if s.get("healthRestriction", "Sem restrição") == "Sem restrição"]
     mobile_drivers = [s for s in unrestricted if s.get("isDriver")]
     mobile_others = [s for s in unrestricted if not s.get("isDriver")]
 
-    # Ordena de forma determinística variando com o dia para equilíbrio
     def order_agents(ags):
         if not ags:
             return []
@@ -557,8 +625,7 @@ def allocate_shift_with_rotation(
         chosen = min(pool, key=score)
         return chosen, repeated
 
-    # Pool de rastreamento para permitir troca anti-repetição entre pares compatíveis
-    assigned_rotative_meta = []  # list of dicts {agent, post_id, repeated, pool_tag, candidates}
+    assigned_rotative_meta = []
 
     def place_rotative(agent, post, repeated, pool_tag, candidates):
         if repeated:
@@ -575,7 +642,6 @@ def allocate_shift_with_rotation(
             "pool_tag": pool_tag, "candidates": candidates
         })
 
-    # 3A. Alocar servidores com restrição de saúde prioritariamente em postos Leves (rotacionando entre eles)
     leve_posts = [p for p in rotatable_posts if p["criticality"] == "Leve"]
     mod_posts = [p for p in rotatable_posts if p["criticality"] == "Moderado"]
     restricted_cands = leve_posts if leve_posts else (mod_posts if mod_posts else rotatable_posts)
@@ -585,14 +651,12 @@ def allocate_shift_with_rotation(
         if chosen:
             place_rotative(s, chosen, rep, "restricted", restricted_cands)
 
-    # 3B. Garantir 1 motorista habilitado por viatura (requiresDriver) em ordem de criticidade
     driver_posts = [p for p in rotatable_posts if p.get("requiresDriver")]
     remaining_drivers = list(mobile_drivers)
 
     for p in driver_posts:
         if not remaining_drivers:
             break
-        # Escolhe motorista que NÃO trabalhou neste posto no último plantão e que menos o visitou
         non_rep_drv = [d for d in remaining_drivers if last_post_map.get(d["id"]) != p["id"]]
         drv_pool = non_rep_drv if non_rep_drv else remaining_drivers
         repeated = (len(non_rep_drv) == 0 and any(last_post_map.get(d["id"]) == p["id"] for d in drv_pool))
@@ -603,13 +667,10 @@ def allocate_shift_with_rotation(
         remaining_drivers.remove(chosen_drv)
         place_rotative(chosen_drv, p, repeated, "driver", driver_posts)
 
-    # 3C. Alocar demais agentes (não-motoristas + motoristas excedentes) cobrindo postos vazios e depois reforçando viaturas/postos críticos
     general_pool = mobile_others + remaining_drivers
     for s in general_pool:
-        # Prefere primeiro postos ainda vazios; depois distribui equilibradamente priorizando Alto -> Moderado -> Leve
         empty_posts = [p for p in rotatable_posts if len(assignments[p["id"]]) == 0]
         if empty_posts:
-            # Se existir posto vazio diferente do último posto do agente, usa-o; senão considera todos os rotativos
             if any(p["id"] != last_post_map.get(s["id"]) for p in empty_posts):
                 chosen, rep = pick_best_post(s, empty_posts, prefer_empty=True)
             else:
@@ -619,7 +680,6 @@ def allocate_shift_with_rotation(
         if chosen:
             place_rotative(s, chosen, rep, "general", rotatable_posts)
 
-    # 4. Passo de otimização por troca: elimina qualquer repetição evitável entre agentes do mesmo grupo
     for item_a in assigned_rotative_meta:
         if not item_a["repeated"]:
             continue
@@ -633,7 +693,6 @@ def allocate_shift_with_rotation(
             if pid_a == pid_b:
                 continue
             if last_post_map.get(ag_a["id"]) != pid_b and last_post_map.get(ag_b["id"]) != pid_a:
-                # Realiza a troca limpa nas listas de assignments
                 assignments[pid_a] = [x for x in assignments[pid_a] if x["id"] != ag_a["id"]]
                 assignments[pid_b] = [x for x in assignments[pid_b] if x["id"] != ag_b["id"]]
                 new_tag = "Recomposto (Falta)" if is_shortage_mode else ""
@@ -645,12 +704,10 @@ def allocate_shift_with_rotation(
                 assigned_records[ag_b["id"]] = (pid_a, False)
                 break
 
-    # 5. Atualizar histórico de último posto e contagem de visitas
     for ag_id, (pid, _) in assigned_records.items():
         last_post_map[ag_id] = pid
         visit_count_map[(ag_id, pid)] = visit_count_map.get((ag_id, pid), 0) + 1
 
-    # Métricas do dia
     repeated_count = sum(1 for _, (_, rep) in assigned_records.items() if rep)
     uncovered = [p["name"] for p in rotatable_posts if len(assignments[p["id"]]) == 0]
     drivers_missing = [
@@ -665,7 +722,6 @@ def allocate_shift_with_rotation(
     }
 
 def formulate_month_schedule(month_str, parity_mode, preserve_last_minute=True):
-    """Formula a escala completa de qualquer mês/ano com rodízio obrigatório e salva no banco."""
     days = get_days_in_month(month_str, parity_override=parity_mode)
     last_post_map = {}
     visit_count_map = {}
@@ -677,7 +733,6 @@ def formulate_month_schedule(month_str, parity_mode, preserve_last_minute=True):
                 s for s in db["staff"]
                 if s["status"] == "Ativo" and s["team"] == d["team"] and s["shift"] == sh
             ]
-            # Preserva eventuais inclusões manuais de Última Hora se solicitado
             preserved_lm = {}
             if preserve_last_minute:
                 for p in db["posts"]:
@@ -721,7 +776,6 @@ def formulate_month_schedule(month_str, parity_mode, preserve_last_minute=True):
     return len(days), total_repeated
 
 def get_previous_duty_posts_for_day(target_day_obj, shift):
-    """Consulta em qual posto cada agente trabalhou no plantão anterior da mesma equipe para evitar repetição."""
     all_days = get_days_in_month(f"{target_day_obj['year']}-{target_day_obj['mm']}")
     prev_days = [d for d in all_days if d["day"] < target_day_obj["day"] and d["team"] == target_day_obj["team"]]
     last_post_map = {}
@@ -737,7 +791,6 @@ def get_previous_duty_posts_for_day(target_day_obj, shift):
     return last_post_map, visit_count_map
 
 def reformulate_day_shortage(target_day_obj, shifts_to_run, absent_ids, allow_cover_vacated_fixed=False):
-    """Reorganiza o efetivo móvel no dia escolhido diante de faltas, preservando agentes fixos."""
     summary_lines = []
     for sh in shifts_to_run:
         active_team_shift = [
@@ -897,8 +950,10 @@ logo_src = db["logoDataUrl"] if db.get("logoDataUrl") else DEFAULT_LOGO_DATA_URI
 role_text = "⚡ MODO SUBCOMANDO ATIVO (EDIÇÃO)" if st.session_state.is_admin else "👁️ MODO EQUIPE (SOMENTE LEITURA)"
 role_bg = "#eab308; color:#0f172a;" if st.session_state.is_admin else "#1e293b; color:#e2e8f0;"
 storage_badge = st.session_state.get("storage_mode", "")
+sync_time = st.session_state.get("last_sync_time", "")
+storage_text = f"{storage_badge} ({sync_time})" if sync_time else storage_badge
 
-col_logo, col_title, col_actions = st.columns([1.15, 6.1, 3.25])
+col_logo, col_title, col_actions = st.columns([1.15, 5.8, 3.55])
 
 with col_logo:
     st.markdown(f"""
@@ -939,17 +994,17 @@ with col_title:
           <span style="padding:5px 12px; border-radius:999px; font-size:11px; font-weight:800; background:{role_bg}">
             {role_text}
           </span>
-          <span style="font-size:10px; color:#94a3b8; font-weight:600;">{storage_badge}</span>
+          <span style="font-size:10px; color:#94a3b8; font-weight:600;">{storage_text}</span>
         </div>
       </div>
     </div>
     """, unsafe_allow_html=True)
 
 with col_actions:
-    c_auth, c_pass, c_bkp = st.columns(3)
+    c_auth, c_sheets, c_pass, c_bkp = st.columns(4)
     with c_auth:
         if not st.session_state.is_admin:
-            with st.popover("🔐 Subcomando", use_container_width=True):
+            with st.popover("🔐 Admin", use_container_width=True):
                 pin = st.text_input("Senha (Padrão: 153)", type="password", key="auth_pin_input")
                 if st.button("Entrar", type="primary", key="btn_auth_login", use_container_width=True):
                     if pin == db.get("adminPassword", "153"):
@@ -958,8 +1013,27 @@ with col_actions:
                     else:
                         st.error("Senha incorreta!")
         else:
-            if st.button("🔒 Sair Admin", key="btn_auth_logout", use_container_width=True):
+            if st.button("🔒 Sair", key="btn_auth_logout", use_container_width=True):
                 st.session_state.is_admin = False
+                st.rerun()
+
+    with c_sheets:
+        sheets_ok = not bool(st.session_state.get("gsheet_error")) and "Conectado" in st.session_state.get("storage_mode", "")
+        with st.popover("☁️ Sheets" if sheets_ok else "⚠️ Sheets", use_container_width=True):
+            if sheets_ok:
+                st.success("Conectado ao Google Sheets!")
+                if st.session_state.get("gsheet_email"):
+                    st.caption(f"Robô: `{st.session_state['gsheet_email']}`")
+            else:
+                st.error("Google Sheets não conectado:")
+                st.code(st.session_state.get("gsheet_error", "Verifique Secrets e permissões da planilha."), language=None)
+            if st.button("🔄 Gravar no Sheets Agora", type="primary", key="btn_force_push_sheets", use_container_width=True):
+                ok = save_data(force_reconnect=True)
+                if ok:
+                    st.success("Dados gravados na aba Dados_Sistema do Sheets!")
+                st.rerun()
+            if st.button("📥 Recarregar do Sheets", key="btn_force_pull_sheets", use_container_width=True):
+                st.session_state.db = load_data(force_reconnect=True)
                 st.rerun()
 
     with c_pass:
@@ -967,7 +1041,7 @@ with col_actions:
             with st.popover("🔑 Senha", use_container_width=True):
                 curr_p = st.text_input("Senha Atual", type="password", key="pass_curr_input")
                 new_p = st.text_input("Nova Senha", type="password", key="pass_new_input")
-                if st.button("Atualizar Senha", key="btn_pass_save", use_container_width=True):
+                if st.button("Atualizar", key="btn_pass_save", use_container_width=True):
                     if curr_p != db.get("adminPassword", "153"):
                         st.error("Senha atual incorreta.")
                     elif len(new_p.strip()) < 3:
@@ -980,7 +1054,7 @@ with col_actions:
     with c_bkp:
         with st.popover("💾 Backup", use_container_width=True):
             st.download_button(
-                "📥 Salvar Backup (.json)",
+                "📥 Salvar (.json)",
                 data=json.dumps(db, ensure_ascii=False, indent=2),
                 file_name=f"Backup_GCM_Neves_{db['currentMonth']}.json",
                 mime="application/json",
@@ -994,30 +1068,41 @@ with col_actions:
                     save_data()
                     st.rerun()
 
+# Aviso imediato para o Admin se o Sheets estiver desconectado
+if st.session_state.is_admin and st.session_state.get("gsheet_error"):
+    st.error(f"⚠️ **Google Sheets desconectado — clique em `⚠️ Sheets` no topo para reconectar:** {st.session_state['gsheet_error']}")
+
 if st.session_state.is_admin:
     h_warns = get_health_warnings()
     if h_warns:
         nomes_alerta = ", ".join([f"{s['warName']} ({p['name']} - {p['criticality']})" for s, p in h_warns])
-        st.warning(f"🩺 **Alerta de Saúde / Ergonomia:** {len(h_warns)} agente(s) com limitação física em posto de maior intensidade: {nomes_alerta}. Acesse a aba **Efetivo** para realocar em 1 clique para áreas de nível **Leve**.")
+        st.warning(f"🩺 **Alerta de Saúde / Ergonomia:** {len(h_warns)} agente(s) com limitação física em posto de maior intensidade: {nomes_alerta}.")
 
 # ==============================================================================
-# ABAS PRINCIPAIS
+# NAVEGAÇÃO PERSISTENTE POR ABAS (NUNCA REDIRECIONA PARA A ABA INICIAL)
 # ==============================================================================
 ativos_count = sum(1 for s in db["staff"] if s["status"] == "Ativo")
+nav_items = [
+    ("escala", "📅 Escala 12/36 Mensal"),
+    ("efetivo", f"👥 Efetivo & Saúde ({ativos_count}/{len(db['staff'])})"),
+    ("postos", f"🚓 Postos & Setores ({len(db['posts'])})"),
+    ("ferias", f"🏖️ Férias & Licenças ({len(db['leaves'])})"),
+    ("avisos", f"📢 Mural de Avisos ({len(db['notices'])})"),
+]
 
-tabs = st.tabs([
-    "📅 Escala 12/36 Mensal",
-    f"👥 Efetivo, Motoristas & Saúde ({ativos_count}/{len(db['staff'])})",
-    f"🚓 Postos, Viaturas & Setores ({len(db['posts'])})",
-    f"🏖️ Férias & Licenças ({len(db['leaves'])})",
-    f"📢 Mural de Avisos ({len(db['notices'])})"
-])
+nav_cols = st.columns(len(nav_items))
+for idx_nav, (tab_key, tab_label) in enumerate(nav_items):
+    btn_type = "primary" if st.session_state.active_tab == tab_key else "secondary"
+    if nav_cols[idx_nav].button(tab_label, key=f"nav_btn_{tab_key}", type=btn_type, use_container_width=True):
+        st.session_state.active_tab = tab_key
+        st.rerun()
+
+st.divider()
 
 # ==============================================================================
 # ABA 1: ESCALA 12/36 MENSAL
 # ==============================================================================
-with tabs[0]:
-    # Legenda de Feriados Nacionais, Eventos Municipais e Especialidades
+if st.session_state.active_tab == "escala":
     with st.container(border=True):
         l1, l2 = st.columns([4.2, 1.1])
         with l1:
@@ -1047,7 +1132,7 @@ with tabs[0]:
                             save_data()
                             st.rerun()
 
-    # Faixa de Escalas Mensais já Formuladas e Salvas
+    # Faixa de Escalas Mensais Salvas
     saved_months = db.get("savedMonths", {})
     if saved_months:
         sm_keys = sorted(saved_months.keys())
@@ -1072,6 +1157,14 @@ with tabs[0]:
                 db["parityMode"] = saved_months[quick_m].get("parityMode", db["parityMode"])
                 save_data()
                 st.rerun()
+
+    # Aviso de agentes importados via .txt aguardando definição de Guarnição/Turno na Escala
+    unassigned_agents = [
+        s for s in db["staff"]
+        if s["status"] == "Ativo" and (s.get("team") not in ("Alfa", "Bravo") or s.get("shift") not in ("Diurno", "Noturno"))
+    ]
+    if st.session_state.is_admin and unassigned_agents:
+        st.info(f"📋 **{len(unassigned_agents)} agente(s) importado(s)** ainda sem Guarnição/Turno definido. Use o botão **📋 Definir Equipe/Turno na Escala** abaixo para alocá-los antes de formular a escala.")
 
     # Painel de Filtros Operacionais
     with st.container(border=True):
@@ -1154,7 +1247,6 @@ with tabs[0]:
                 key="flt_crit_sel"
             )
 
-    # Filtragem de Postos e Dias
     visible_posts = [
         p for p in db["posts"]
         if (filter_avail == "ALL" or (filter_avail == "AVAILABLE_ONLY" and p["availability"] == "Disponível para trabalho") or p["availability"] == filter_avail)
@@ -1187,7 +1279,7 @@ with tabs[0]:
                 continue
         filtered_days.append(d)
 
-    # BARRA 1: VISUALIZAÇÃO, FORMULAR ESCALA, REFORMULAR POR FALTA DE EFETIVO E IMPRESSÃO A4
+    # BARRA 1: VISUALIZAÇÃO, FORMULAR ESCALA, REFORMULAR FALTA E IMPRIMIR A4
     tb1, tb2, tb3, tb4 = st.columns([1.4, 1.8, 2.3, 1.3])
     with tb1:
         view_mode = st.radio("Visualização", ["🖥️ Tabela (PC)", "📱 Cards (Mobile)"], horizontal=True, label_visibility="collapsed", key="escala_view_radio")
@@ -1197,8 +1289,8 @@ with tabs[0]:
             with st.popover("⚙️ Formular Escala", use_container_width=True):
                 st.markdown("**⚙️ Formular e Salvar Escala Mensal (Rodízio Obrigatório)**")
                 st.caption(
-                    "Gera a escala de qualquer mês respeitando os agentes fixos (Trânsito, Vídeo Monitoramento, CEOP, Gabinete, Delegacia Justinópolis e GPE), "
-                    "motoristas nas viaturas, restrições de saúde (nível Leve) e **proibindo repetir o mesmo posto em plantões consecutivos**."
+                    "Gera a escala de qualquer mês respeitando os agentes fixos, motoristas nas viaturas, "
+                    "restrições de saúde (nível Leve) e **proibindo repetir o mesmo posto em plantões consecutivos**."
                 )
                 fc_m, fc_y = st.columns(2)
                 fm_m = fc_m.selectbox("Mês", list(MONTHS_PT.keys()), index=list(MONTHS_PT.keys()).index(cm), format_func=lambda k: MONTHS_PT[k], key="fm_month_sel")
@@ -1223,7 +1315,7 @@ with tabs[0]:
                     msg = f"Escala de {MONTHS_PT[fm_m]}/{fm_y} ({n_days} dias) formulada e salva!"
                     if n_rep > 0:
                         msg += f" ({n_rep} exceção(ões) sinalizada(s) por falta de efetivo para alternância)."
-                    st.success(msg)
+                    st.session_state.last_reform_msg = msg
                     st.rerun()
 
     with tb3:
@@ -1231,8 +1323,8 @@ with tabs[0]:
             with st.popover("🚨 Reformular Escala Pela Falta de Efetivo", use_container_width=True):
                 st.markdown("**🚨 Reformular Dia por Falta de Efetivo**")
                 st.caption(
-                    "Selecione o dia e quem faltou/não pode trabalhar. Os **agentes fixos permanecem intocados** nos seus setores, "
-                    "e o efetivo móvel é rearranjado automaticamente priorizando criticidade Alta/Moderada e viaturas com motorista."
+                    "Selecione o dia e quem faltou. Os **agentes fixos permanecem intocados** nos seus setores, "
+                    "e o efetivo móvel é rearranjado automaticamente priorizando criticidade Alta/Moderada e motoristas."
                 )
                 rf_day = st.selectbox(
                     "1. Dia a Reformular",
@@ -1243,7 +1335,6 @@ with tabs[0]:
                 rf_shift_opt = st.selectbox("2. Turno Afetado", ["Diurno", "Noturno", "Ambos os Turnos"], key="rf_shift_sel")
                 rf_shifts = ["Diurno", "Noturno"] if rf_shift_opt == "Ambos os Turnos" else [rf_shift_opt]
 
-                # Lista os agentes ativos da equipe/turno naquele dia para marcar quem faltou
                 day_staff_pool = [
                     s for s in db["staff"]
                     if s["status"] == "Ativo" and s["team"] == rf_day["team"] and s["shift"] in rf_shifts
@@ -1292,13 +1383,43 @@ with tabs[0]:
                 components.html(a4_html_doc, height=520, scrolling=True)
 
     if st.session_state.get("last_reform_msg"):
-        st.info(f"✅ {st.session_state.pop('last_reform_msg')}")
+        st.success(f"✅ {st.session_state.pop('last_reform_msg')}")
 
-    # BARRA 2 (ADMIN): ÚLTIMA HORA, EDITAR/MOVER AGENTE E FIXAR ESCALA ATUAL
+    # BARRA 2 (ADMIN): DEFINIR EQUIPE/TURNO NA ESCALA, ÚLTIMA HORA, EDITAR/MOVER E FIXAR
     if st.session_state.is_admin:
-        ad1, ad2, ad3 = st.columns([1.8, 1.8, 1.4])
+        ad0, ad1, ad2, ad3 = st.columns([1.8, 1.6, 1.6, 1.2])
+        with ad0:
+            lbl_alloc = f"📋 Definir Equipe/Turno ({len(unassigned_agents)} pend.)" if unassigned_agents else "📋 Definir Equipe/Turno"
+            with st.popover(lbl_alloc, use_container_width=True):
+                st.markdown("**📋 Alocar Equipe (Alfa/Bravo) e Turno (Diurno/Noturno)**")
+                st.caption("Selecione um ou vários agentes cadastrados/importados e defina em qual Guarnição e Turno eles entram na escala.")
+                all_active_staff = [s for s in db["staff"] if s["status"] == "Ativo"]
+                s_map_alloc = {s["id"]: s for s in all_active_staff}
+                only_unassigned = st.checkbox("Mostrar apenas quem está 'A definir'", value=bool(unassigned_agents), key="alloc_only_undef")
+                pool_alloc = unassigned_agents if only_unassigned else all_active_staff
+                sel_alloc_ids = st.multiselect(
+                    "Selecionar servidores",
+                    options=[s["id"] for s in pool_alloc],
+                    format_func=lambda sid: f"{s_map_alloc[sid]['warName']} (Eq: {s_map_alloc[sid]['team']} | {s_map_alloc[sid]['shift']})",
+                    key="alloc_ms_ids"
+                )
+                ac1, ac2 = st.columns(2)
+                alloc_team = ac1.selectbox("Guarnição", ["Alfa", "Bravo", "Dividir Alfa / Bravo"], key="alloc_team_sel")
+                alloc_shift = ac2.selectbox("Turno", ["Diurno", "Noturno"], key="alloc_shift_sel")
+                if st.button("✅ Aplicar Equipe e Turno", type="primary", key="btn_apply_alloc", use_container_width=True):
+                    if sel_alloc_ids:
+                        for idx_a, sid in enumerate(sel_alloc_ids):
+                            stf_obj = s_map_alloc[sid]
+                            stf_obj["team"] = ("Alfa" if idx_a % 2 == 0 else "Bravo") if alloc_team == "Dividir Alfa / Bravo" else alloc_team
+                            stf_obj["shift"] = alloc_shift
+                            stf_obj["hours"] = "07:00 às 19:00" if alloc_shift == "Diurno" else "19:00 às 07:00"
+                            stf_obj["lunch"] = "12:00 às 13:00" if alloc_shift == "Diurno" else "23:00 às 00:00"
+                        save_data()
+                        st.session_state.last_reform_msg = f"{len(sel_alloc_ids)} servidor(es) alocado(s) em {alloc_team} / {alloc_shift}!"
+                        st.rerun()
+
         with ad1:
-            with st.popover("⚡ + Última Hora (Sem alterar escala)", use_container_width=True):
+            with st.popover("⚡ + Última Hora", use_container_width=True):
                 st.markdown("**⚡ Inclusão de Última Hora (Não-Destrutiva)**")
                 st.caption("Insere reforço/troca pontual mantendo todos os componentes anteriores da escala intactos.")
                 lm_day_sel = st.selectbox("Dia", all_days_month, format_func=lambda x: f"Dia {x['dd']}/{x['mm']} ({x['weekDay']}) - Eq. {x['team']}", key="lm_day_sel")
@@ -1313,7 +1434,7 @@ with tabs[0]:
                 lm_hours = st.text_input("🕒 Horário do Plantão", value=def_h, key=f"lm_hours_in_{lm_shift_sel}")
                 lm_lunch = st.text_input("🍽️ Intervalo do Almoço", value=def_l, key=f"lm_lunch_in_{lm_shift_sel}")
                 lm_tag = st.selectbox("Motivo", ["Última Hora", "Reforço", "Hora Extra", "Permuta", "Cobertura Motorista"], key="lm_tag_sel")
-                if st.button("⚡ Inserir sem alterar escala anterior", type="primary", key="btn_lm_insert", use_container_width=True):
+                if st.button("⚡ Inserir sem alterar escala", type="primary", key="btn_lm_insert", use_container_width=True):
                     if final_lm_name:
                         slot_list = ensure_slot_override(lm_day_sel["dateKey"], lm_day_sel["team"], lm_post_sel["id"], lm_shift_sel)
                         slot_list.append({
@@ -1324,11 +1445,11 @@ with tabs[0]:
                             "tag": lm_tag
                         })
                         save_data()
-                        st.success(f"{final_lm_name} adicionado!")
+                        st.session_state.last_reform_msg = f"{final_lm_name} inserido em {lm_day_sel['dd']}/{lm_day_sel['mm']}!"
                         st.rerun()
 
         with ad2:
-            with st.popover("👮 Selecionar p/ Editar ou Mover", use_container_width=True):
+            with st.popover("👮 Editar / Mover Agente", use_container_width=True):
                 st.markdown("**🎯 Editar Agente, Horário, Almoço ou Transferir**")
                 ed_day = st.selectbox("1. Dia", all_days_month, format_func=lambda x: f"Dia {x['dd']}/{x['mm']} ({x['weekDay']}) - Eq. {x['team']}", key="ed_d")
                 ed_post = st.selectbox("2. Posto Atual", db["posts"], format_func=lambda x: x["name"], key="ed_p")
@@ -1373,7 +1494,7 @@ with tabs[0]:
                             st.rerun()
 
         with ad3:
-            if st.button("🔒 Fixar Escala Atual", key="btn_freeze_month", use_container_width=True, help="Blinda os plantões deste mês contra mudanças futuras no efetivo"):
+            if st.button("🔒 Fixar Mês", key="btn_freeze_month", use_container_width=True, help="Blinda os plantões deste mês contra mudanças futuras"):
                 for d in all_days_month:
                     for p in db["posts"]:
                         for sh in ("Diurno", "Noturno"):
@@ -1381,7 +1502,7 @@ with tabs[0]:
                 save_data()
                 st.toast("Escala mensal fixada!", icon="🔒")
 
-    # QUADRO INTERATIVO DE ARRASTAR E SOLTAR (DRAG & DROP) — MODO SUBCOMANDO
+    # QUADRO INTERATIVO DE ARRASTAR E SOLTAR (DRAG & DROP)
     if st.session_state.is_admin:
         with st.expander("✋ Quadro Interativo: Arrastar e Soltar Agentes entre Postos (Drag & Drop)", expanded=False):
             if not HAS_SORTABLES:
@@ -1419,10 +1540,10 @@ with tabs[0]:
                                 })
                         db["scheduleOverrides"][f"{dd_day['dateKey']}|{p['id']}|{dd_shift}"] = new_slot_objs
                     save_data()
-                    st.success(f"Distribuição do dia {dd_day['dd']}/{dd_day['mm']} ({dd_shift}) atualizada!")
+                    st.session_state.last_reform_msg = f"Distribuição do dia {dd_day['dd']}/{dd_day['mm']} ({dd_shift}) atualizada!"
                     st.rerun()
 
-    # RENDERIZAÇÃO PRINCIPAL DA ESCALA (TABELA OU CARDS)
+    # RENDERIZAÇÃO PRINCIPAL DA ESCALA
     if not filtered_days:
         st.warning("Nenhum dia ou plantão encontrado para os filtros aplicados.")
     elif "Tabela" in view_mode:
@@ -1567,7 +1688,7 @@ with tabs[0]:
 # ==============================================================================
 # ABA 2: EFETIVO, MOTORISTAS, FIXAÇÕES & LIMITAÇÕES DE SAÚDE
 # ==============================================================================
-with tabs[1]:
+elif st.session_state.active_tab == "efetivo":
     total_s = len(db["staff"])
     ativos_s = sum(1 for s in db["staff"] if s["status"] == "Ativo")
     diurnos_s = sum(1 for s in db["staff"] if s["status"] == "Ativo" and s["shift"] == "Diurno")
@@ -1580,9 +1701,12 @@ with tabs[1]:
     m1.metric("🟢 Ativos (Escala)", f"{ativos_s}/{total_s}")
     m2.metric("☀️ Diurno", diurnos_s)
     m3.metric("🌙 Noturno", noturnos_s)
-    m4.metric("🚗 Motoristas Ativos", drivers_s)
+    m4.metric("🚗 Motoristas", drivers_s)
     m5.metric("📌 Setores Fixos", fixed_s)
     m6.metric("🩺 Restrição Saúde", health_s)
+
+    if st.session_state.get("efetivo_feedback"):
+        st.success(st.session_state.pop("efetivo_feedback"))
 
     if st.session_state.is_admin:
         c_act1, c_act2, c_act3 = st.columns([1.8, 1.8, 2.4])
@@ -1602,28 +1726,21 @@ with tabs[1]:
                                 s["fixedTraffic"] = False
                                 moved += 1
                     save_data()
-                    st.success(f"{moved} servidor(es) com limitação de saúde realocado(s) para postos de patrulhamento Leve!")
+                    st.session_state.efetivo_feedback = f"{moved} servidor(es) com limitação de saúde realocado(s) para postos de patrulhamento Leve!"
                     st.rerun()
 
-        # BOTÃO DE IMPORTAÇÃO EM MASSA DE LISTA .TXT
+        # UPLOAD .TXT SIMPLIFICADO — APENAS OS NOMES
         with c_act2:
-            with st.popover("📄 Importar Lista de Nomes (.txt)", use_container_width=True):
-                st.markdown("**📄 Cadastro Automático via Arquivo `.txt`**")
-                st.caption("Envie um arquivo `.txt` contendo **um nome por linha**. Escolha abaixo como os nomes devem ser salvos.")
+            with st.popover("📄 Importar Lista (.txt)", use_container_width=True):
+                st.markdown("**📄 Importar Nomes (.txt)**")
+                st.caption("Suba um arquivo `.txt` com um nome por linha. Equipe e turno são escolhidos depois na aba **Escala**.")
                 uploaded_txt = st.file_uploader("Selecionar arquivo .txt", type=["txt"], key="txt_upload_staff")
                 txt_name_mode = st.radio(
-                    "Os nomes do arquivo são:",
+                    "Cadastrar os nomes como:",
                     ["Nome Completo", "Nome de Guerra"],
                     horizontal=True,
                     key="txt_name_mode"
                 )
-                txt_add_prefix = st.checkbox("Adicionar prefixo 'GCM ' no Nome de Guerra se não tiver", value=True, key="txt_prefix_chk")
-                tc1, tc2 = st.columns(2)
-                txt_team_mode = tc1.selectbox("Guarnição inicial", ["Alfa", "Bravo", "Alternar Alfa / Bravo"], key="txt_team_mode")
-                txt_shift_def = tc2.selectbox("Turno inicial", ["Diurno", "Noturno"], key="txt_shift_def")
-                txt_post_def = st.selectbox("Posto inicial padrão", db["posts"], format_func=lambda x: x["name"], key="txt_post_def")
-                txt_status_def = st.selectbox("Status inicial", ["Ativo", "Inativo", "Curso"], key="txt_status_def")
-
                 if uploaded_txt is not None:
                     raw_bytes = uploaded_txt.read()
                     try:
@@ -1631,56 +1748,41 @@ with tabs[1]:
                     except UnicodeDecodeError:
                         decoded_txt = raw_bytes.decode("latin-1", errors="ignore")
                     lines = [ln.strip() for ln in decoded_txt.splitlines() if ln.strip()]
-                    st.info(f"Detectados **{len(lines)}** nome(s) no arquivo.")
+                    st.info(f"**{len(lines)}** nome(s) encontrado(s).")
                     if lines:
                         st.caption("Prévia: " + ", ".join(lines[:5]) + ("..." if len(lines) > 5 else ""))
 
-                    if st.button("✅ Importar e Cadastrar Todos", type="primary", key="btn_txt_import_go", use_container_width=True):
-                        existing_keys = {
-                            (s["warName"].strip().lower(), s.get("fullName", "").strip().lower())
-                            for s in db["staff"]
-                        }
+                    if st.button("✅ Importar Nomes", type="primary", key="btn_txt_import_go", use_container_width=True):
                         existing_war = {s["warName"].strip().lower() for s in db["staff"]}
                         existing_full = {s.get("fullName", "").strip().lower() for s in db["staff"] if s.get("fullName", "").strip()}
-
                         added_cnt = 0
                         skipped_cnt = 0
                         for idx_ln, raw_name in enumerate(lines):
                             if txt_name_mode == "Nome Completo":
                                 full_name = raw_name
                                 parts = raw_name.split()
-                                base_war = f"{parts[0]} {parts[-1]}" if len(parts) >= 2 else parts[0]
-                                war_name = f"GCM {base_war}" if (txt_add_prefix and not base_war.upper().startswith("GCM")) else base_war
+                                war_name = f"{parts[0]} {parts[-1]}" if len(parts) >= 2 else parts[0]
                                 if full_name.lower() in existing_full:
                                     skipped_cnt += 1
                                     continue
                             else:
                                 full_name = ""
-                                war_name = f"GCM {raw_name}" if (txt_add_prefix and not raw_name.upper().startswith("GCM")) else raw_name
+                                war_name = raw_name
                                 if war_name.lower() in existing_war:
                                     skipped_cnt += 1
                                     continue
 
-                            if txt_team_mode == "Alternar Alfa / Bravo":
-                                team_assigned = "Alfa" if (idx_ln % 2 == 0) else "Bravo"
-                            else:
-                                team_assigned = txt_team_mode
-
-                            hours_def = "07:00 às 19:00" if txt_shift_def == "Diurno" else "19:00 às 07:00"
-                            lunch_def = "12:00 às 13:00" if txt_shift_def == "Diurno" else "23:00 às 00:00"
-                            new_re = generate_next_re()
-
                             db["staff"].append({
                                 "id": f"s_{int(datetime.now().timestamp())}_{idx_ln}",
-                                "re": new_re,
+                                "re": generate_next_re(),
                                 "warName": war_name,
                                 "fullName": full_name,
-                                "team": team_assigned,
-                                "shift": txt_shift_def,
-                                "hours": hours_def,
-                                "lunch": lunch_def,
-                                "postId": txt_post_def["id"],
-                                "status": txt_status_def,
+                                "team": "A definir",
+                                "shift": "A definir",
+                                "hours": "A definir",
+                                "lunch": "A definir",
+                                "postId": "",
+                                "status": "Ativo",
                                 "isDriver": False,
                                 "cnhCategory": "Não dirige",
                                 "vehicleSkill": "Nenhum",
@@ -1695,22 +1797,23 @@ with tabs[1]:
                             added_cnt += 1
 
                         save_data()
-                        st.success(f"Importação concluída: **{added_cnt}** servidor(es) cadastrado(s) ({skipped_cnt} duplicado(s) ignorado(s)).")
+                        st.session_state.efetivo_feedback = f"Importados **{added_cnt}** servidor(es) ({skipped_cnt} duplicado(s) ignorado(s))."
                         st.rerun()
 
-        with st.expander("➕ Cadastrar Novo Servidor (Turno, Motorista, Fixação e Saúde)", expanded=False):
+        with st.expander("➕ Cadastrar Novo Servidor Individualmente", expanded=False):
             with st.form("form_add_staff", clear_on_submit=True):
                 fc1, fc2, fc3, fc4 = st.columns(4)
                 s_re = fc1.text_input("Matrícula / RE *", placeholder="Ex: GCM-109", key="fs_re")
                 s_war = fc2.text_input("Nome de Guerra *", placeholder="Ex: GCM Oliveira", key="fs_war")
                 s_full = fc3.text_input("Nome Completo", key="fs_full")
-                s_team = fc4.selectbox("Guarnição 12/36 *", ["Alfa", "Bravo"], key="fs_team")
+                s_team = fc4.selectbox("Guarnição 12/36", TEAM_OPTIONS, key="fs_team")
 
                 fc5, fc6, fc7, fc8, fc9 = st.columns(5)
-                s_shift = fc5.selectbox("Turno *", ["Diurno", "Noturno"], key="fs_shift")
-                s_hours = fc6.text_input("🕒 Horário Plantão *", value="07:00 às 19:00", key="fs_hours")
-                s_lunch = fc7.text_input("🍽️ Intervalo Almoço *", value="12:00 às 13:00", key="fs_lunch")
-                s_post = fc8.selectbox("Posto / Viatura Padrão *", db["posts"], format_func=lambda x: f"{x['name']} ({x['criticality']})", key="fs_post")
+                s_shift = fc5.selectbox("Turno", SHIFT_OPTIONS, key="fs_shift")
+                s_hours = fc6.text_input("🕒 Horário Plantão", value="07:00 às 19:00", key="fs_hours")
+                s_lunch = fc7.text_input("🍽️ Intervalo Almoço", value="12:00 às 13:00", key="fs_lunch")
+                post_opts_form = [{"id": "", "name": "— A definir —", "criticality": ""}] + db["posts"]
+                s_post = fc8.selectbox("Posto / Viatura Base", post_opts_form, format_func=lambda x: f"{x['name']} ({x['criticality']})" if x["id"] else x["name"], key="fs_post")
                 s_status = fc9.selectbox("Status *", ["Ativo", "Férias", "Afastado", "Curso", "Inativo"], key="fs_status")
 
                 st.markdown("**🚗 Motorista, 🎖️ Qualidade / Setor Fixo e 🩺 Particularidades de Saúde**")
@@ -1755,17 +1858,18 @@ with tabs[1]:
                             "healthNotes": s_hnotes.strip()
                         })
                         save_data()
-                        st.success(f"{s_war} cadastrado com sucesso!")
+                        st.session_state.efetivo_feedback = f"{s_war} cadastrado com sucesso!"
                         st.rerun()
 
     sf1, sf2 = st.columns([2, 2])
     staff_search = sf1.text_input("🔍 Buscar servidor por nome ou RE", placeholder="Digite o nome ou matrícula...", key="stf_search_in")
     staff_profile_filter = sf2.selectbox(
         "Filtrar perfil operacional / qualidade",
-        ["TODOS", "ATIVOS", "ROTATIVOS", "MOTORISTAS", "SAUDE_RESTRITA"] + [r for r in FIXED_ROLE_OPTIONS if r != ROTATIVE_ROLE],
+        ["TODOS", "ATIVOS", "SEM_TURNO", "ROTATIVOS", "MOTORISTAS", "SAUDE_RESTRITA"] + [r for r in FIXED_ROLE_OPTIONS if r != ROTATIVE_ROLE],
         format_func=lambda x: {
             "TODOS": "👥 Todo o Efetivo",
             "ATIVOS": "🟢 Apenas Ativos na Escala",
+            "SEM_TURNO": "📋 Apenas sem Equipe/Turno (Importados)",
             "ROTATIVOS": "🔄 Apenas Efetivo Rotativo (Sem Fixação)",
             "MOTORISTAS": "🚗 Apenas Possíveis Motoristas",
             "SAUDE_RESTRITA": "🩺 Apenas com Limitação de Saúde"
@@ -1773,24 +1877,62 @@ with tabs[1]:
         key="stf_profile_sel"
     )
 
-    post_map = {p["id"]: p for p in db["posts"]}
-    p_ids = [p["id"] for p in db["posts"]]
-
-    for idx, s in enumerate(db["staff"]):
+    # Filtra servidores visíveis
+    filtered_staff = []
+    for s in db["staff"]:
         f_role = get_agent_fixed_role(s)
         if staff_search.strip():
             sq = staff_search.strip().lower()
             if sq not in s["warName"].lower() and sq not in s["re"].lower() and sq not in s.get("fullName", "").lower():
                 continue
         if staff_profile_filter == "ATIVOS" and s["status"] != "Ativo": continue
+        if staff_profile_filter == "SEM_TURNO" and not (s.get("team") == "A definir" or s.get("shift") == "A definir"): continue
         if staff_profile_filter == "ROTATIVOS" and f_role != ROTATIVE_ROLE: continue
         if staff_profile_filter == "MOTORISTAS" and not s.get("isDriver"): continue
         if staff_profile_filter == "SAUDE_RESTRITA" and s.get("healthRestriction", "Sem restrição") == "Sem restrição": continue
         if staff_profile_filter in FIXED_ROLE_META and staff_profile_filter != ROTATIVE_ROLE and f_role != staff_profile_filter: continue
+        filtered_staff.append(s)
 
+    # BARRA DE SELEÇÃO MÚLTIPLA E EXCLUSÃO EM LOTE (EFETIVO)
+    if st.session_state.is_admin and filtered_staff:
+        selected_staff_ids = [s["id"] for s in db["staff"] if st.session_state.get(f"chk_stf_{s['id']}", False)]
+        b_sel1, b_sel2, b_sel3, _ = st.columns([1.5, 1.5, 2.0, 2.0])
+        if b_sel1.button("☑️ Selecionar Todos", key="btn_stf_sel_all", use_container_width=True):
+            for s in filtered_staff:
+                st.session_state[f"chk_stf_{s['id']}"] = True
+            st.rerun()
+        if b_sel2.button("☐ Limpar Seleção", key="btn_stf_sel_none", use_container_width=True):
+            for s in db["staff"]:
+                st.session_state[f"chk_stf_{s['id']}"] = False
+            st.rerun()
+        if b_sel3.button(
+            f"🗑️ Excluir Selecionados ({len(selected_staff_ids)})",
+            key="btn_stf_del_batch",
+            type="primary" if selected_staff_ids else "secondary",
+            disabled=(len(selected_staff_ids) == 0),
+            use_container_width=True
+        ):
+            ids_set = set(selected_staff_ids)
+            db["staff"] = [s for s in db["staff"] if s["id"] not in ids_set]
+            for sid in ids_set:
+                st.session_state.pop(f"chk_stf_{sid}", None)
+            save_data()
+            st.session_state.efetivo_feedback = f"🗑️ {len(ids_set)} servidor(es) excluído(s)."
+            st.rerun()
+
+    post_map = {p["id"]: p for p in db["posts"]}
+    p_ids = [""] + [p["id"] for p in db["posts"]]
+
+    for s in filtered_staff:
+        f_role = get_agent_fixed_role(s)
         curr_p = post_map.get(s["postId"])
         with st.container(border=True):
-            sc1, sc2, sc3, sc4, sc5, sc6 = st.columns([1.9, 1.0, 1.2, 1.9, 1.3, 0.7])
+            if st.session_state.is_admin:
+                sc_chk, sc1, sc2, sc3, sc4, sc5, sc6 = st.columns([0.4, 1.9, 1.0, 1.1, 1.8, 1.2, 0.7])
+                sc_chk.checkbox("Selecionar", key=f"chk_stf_{s['id']}", label_visibility="collapsed")
+            else:
+                sc1, sc2, sc3, sc4, sc5 = st.columns([2.1, 1.0, 1.2, 1.9, 1.3])
+
             flags_line = []
             if s.get("isDriver"):
                 flags_line.append(f"🚗 Motorista (CNH {s.get('cnhCategory','B')})")
@@ -1806,15 +1948,25 @@ with tabs[1]:
                 sc1.caption(f"📋 Particularidade (Admin): {s['healthNotes']}")
 
             if st.session_state.is_admin:
-                n_team = sc2.selectbox("Equipe", ["Alfa", "Bravo"], index=0 if s["team"] == "Alfa" else 1, key=f"tm_{s['id']}")
-                n_shift = sc3.selectbox("Turno", ["Diurno", "Noturno"], index=0 if s["shift"] == "Diurno" else 1, key=f"sh_{s['id']}")
+                tm_idx = TEAM_OPTIONS.index(s["team"]) if s["team"] in TEAM_OPTIONS else 0
+                sh_idx = SHIFT_OPTIONS.index(s["shift"]) if s["shift"] in SHIFT_OPTIONS else 0
+                n_team = sc2.selectbox("Equipe", TEAM_OPTIONS, index=tm_idx, key=f"tm_{s['id']}")
+                n_shift = sc3.selectbox("Turno", SHIFT_OPTIONS, index=sh_idx, key=f"sh_{s['id']}")
                 curr_p_idx = p_ids.index(s["postId"]) if s["postId"] in p_ids else 0
-                n_post = sc4.selectbox("Posto / Viatura Base", p_ids, index=curr_p_idx, format_func=lambda pid: f"{post_map[pid]['name']} ({post_map[pid]['criticality']})", key=f"ps_{s['id']}")
+                n_post = sc4.selectbox(
+                    "Posto / Viatura Base",
+                    p_ids,
+                    index=curr_p_idx,
+                    format_func=lambda pid: f"{post_map[pid]['name']} ({post_map[pid]['criticality']})" if pid in post_map else "— A definir —",
+                    key=f"ps_{s['id']}"
+                )
                 st_opts = ["Ativo", "Férias", "Afastado", "Curso", "Inativo"]
                 n_status = sc5.selectbox("Status", st_opts, index=st_opts.index(s["status"]) if s["status"] in st_opts else 0, key=f"st_{s['id']}")
 
                 with sc6:
                     with st.popover("⚙️"):
+                        e_war = st.text_input("Nome de Guerra", value=s["warName"], key=f"ewar_{s['id']}")
+                        e_full = st.text_input("Nome Completo", value=s.get("fullName", ""), key=f"efull_{s['id']}")
                         e_drv = st.checkbox("🚗 Motorista", value=s.get("isDriver", False), key=f"drv_{s['id']}")
                         cnh_opts = ["Não dirige", "A", "B", "AB", "C", "D", "AD", "E"]
                         e_cnh = st.selectbox("CNH", cnh_opts, index=cnh_opts.index(s.get("cnhCategory", "Não dirige")) if s.get("cnhCategory") in cnh_opts else 0, key=f"cnh_{s['id']}")
@@ -1831,6 +1983,8 @@ with tabs[1]:
                         e_hr = st.text_input("🕒 Horário Plantão", value=s.get("hours", "07:00 às 19:00"), key=f"ehr_{s['id']}")
                         e_ln = st.text_input("🍽️ Almoço", value=s.get("lunch", "12:00 às 13:00"), key=f"eln_{s['id']}")
                         if st.button("Salvar Detalhes", key=f"svdet_{s['id']}", type="primary", use_container_width=True):
+                            s["warName"] = e_war.strip() or s["warName"]
+                            s["fullName"] = e_full.strip()
                             s["isDriver"] = e_drv
                             s["cnhCategory"] = e_cnh
                             s["fixedRole"] = e_frole
@@ -1842,7 +1996,8 @@ with tabs[1]:
                             save_data()
                             st.rerun()
                         if st.button("🗑️ Excluir Servidor", key=f"del_s_{s['id']}", use_container_width=True):
-                            db["staff"].pop(idx)
+                            db["staff"] = [x for x in db["staff"] if x["id"] != s["id"]]
+                            st.session_state.pop(f"chk_stf_{s['id']}", None)
                             save_data()
                             st.rerun()
 
@@ -1850,22 +2005,28 @@ with tabs[1]:
                     s["team"] = n_team
                     if n_shift != s["shift"]:
                         s["shift"] = n_shift
-                        s["hours"] = "07:00 às 19:00" if n_shift == "Diurno" else "19:00 às 07:00"
-                        s["lunch"] = "12:00 às 13:00" if n_shift == "Diurno" else "23:00 às 00:00"
+                        if n_shift == "Diurno":
+                            s["hours"], s["lunch"] = "07:00 às 19:00", "12:00 às 13:00"
+                        elif n_shift == "Noturno":
+                            s["hours"], s["lunch"] = "19:00 às 07:00", "23:00 às 00:00"
                     s["postId"] = n_post
                     s["status"] = n_status
                     save_data()
                     st.rerun()
             else:
                 sc2.markdown(f"🛡️ **{s['team']}**")
-                sc3.markdown(f"{'☀️ Diurno' if s['shift']=='Diurno' else '🌙 Noturno'}  \n`{s.get('hours')}`")
-                sc4.markdown(f"🚓 {curr_p['name'] if curr_p else '—'}  \n🍽️ `{s.get('lunch')}`")
+                sh_lbl = "☀️ Diurno" if s["shift"] == "Diurno" else ("🌙 Noturno" if s["shift"] == "Noturno" else "📋 A definir")
+                sc3.markdown(f"{sh_lbl}  \n`{s.get('hours')}`")
+                sc4.markdown(f"🚓 {curr_p['name'] if curr_p else '— A definir —'}  \n🍽️ `{s.get('lunch')}`")
                 sc5.markdown(f"{'🟢 Ativo' if s['status']=='Ativo' else '🔴 ' + s['status']}")
 
 # ==============================================================================
 # ABA 3: POSTOS, VIATURAS & SETORES FIXOS
 # ==============================================================================
-with tabs[2]:
+elif st.session_state.active_tab == "postos":
+    if st.session_state.get("postos_feedback"):
+        st.success(st.session_state.pop("postos_feedback"))
+
     if st.session_state.is_admin:
         with st.expander("🚓 Adicionar Novo Posto, Viatura ou Setor Fixo", expanded=False):
             with st.form("form_add_post", clear_on_submit=True):
@@ -1889,14 +2050,44 @@ with tabs[2]:
                             "requiresDriver": p_drv
                         })
                         save_data()
+                        st.session_state.postos_feedback = f"Posto '{p_name.strip()}' adicionado!"
                         st.rerun()
+
+        # Barra de exclusão múltipla de postos
+        sel_post_ids = [p["id"] for p in db["posts"] if st.session_state.get(f"chk_post_{p['id']}", False)]
+        pb1, pb2, pb3, _ = st.columns([1.4, 1.4, 2.0, 2.2])
+        if pb1.button("☑️ Selecionar Todos", key="btn_post_sel_all", use_container_width=True):
+            for p in db["posts"]:
+                st.session_state[f"chk_post_{p['id']}"] = True
+            st.rerun()
+        if pb2.button("☐ Limpar Seleção", key="btn_post_sel_none", use_container_width=True):
+            for p in db["posts"]:
+                st.session_state[f"chk_post_{p['id']}"] = False
+            st.rerun()
+        if pb3.button(
+            f"🗑️ Excluir Postos ({len(sel_post_ids)})",
+            key="btn_post_del_batch",
+            type="primary" if sel_post_ids else "secondary",
+            disabled=(len(sel_post_ids) == 0),
+            use_container_width=True
+        ):
+            ids_set = set(sel_post_ids)
+            db["posts"] = [p for p in db["posts"] if p["id"] not in ids_set]
+            for pid in ids_set:
+                st.session_state.pop(f"chk_post_{pid}", None)
+            save_data()
+            st.session_state.postos_feedback = f"🗑️ {len(ids_set)} posto(s) excluído(s)."
+            st.rerun()
 
     p_cols = st.columns(3)
     for idx, p in enumerate(db["posts"]):
         with p_cols[idx % 3]:
             with st.container(border=True):
                 icon_p = get_post_icon(p.get("category", ""), p.get("requiresDriver", False))
-                st.markdown(f"#### {icon_p} {p['name']}")
+                top_l, top_r = st.columns([4.5, 0.8])
+                top_l.markdown(f"#### {icon_p} {p['name']}")
+                if st.session_state.is_admin:
+                    top_r.checkbox("Sel", key=f"chk_post_{p['id']}", label_visibility="collapsed")
                 st.caption(f"📍 {p['sector']} • **{p.get('category', 'Posto')}**")
                 assigned_active = [s for s in db["staff"] if s["status"] == "Ativo" and s["postId"] == p["id"]]
                 st.markdown(f"Efetivo base vinculado: **{len(assigned_active)}** (`🚗 Motoristas: {sum(1 for a in assigned_active if a.get('isDriver'))}`)")
@@ -1918,7 +2109,8 @@ with tabs[2]:
                         save_data()
                         st.rerun()
                     if st.button("🗑️ Excluir Posto", key=f"del_p_{p['id']}"):
-                        db["posts"].pop(idx)
+                        db["posts"] = [x for x in db["posts"] if x["id"] != p["id"]]
+                        st.session_state.pop(f"chk_post_{p['id']}", None)
                         save_data()
                         st.rerun()
                 else:
@@ -1927,7 +2119,7 @@ with tabs[2]:
 # ==============================================================================
 # ABA 4: FÉRIAS, FOLGAS & LICENÇAS
 # ==============================================================================
-with tabs[3]:
+elif st.session_state.active_tab == "ferias":
     if st.session_state.is_admin:
         with st.form("form_leave", clear_on_submit=True):
             st.subheader("🏖️ Registrar Férias, Folga ou Licença")
@@ -1948,19 +2140,49 @@ with tabs[3]:
                     save_data()
                     st.rerun()
 
-    for idx, lv in enumerate(db["leaves"]):
-        with st.container(border=True):
-            c1, c2 = st.columns([5, 1])
-            c1.markdown(f"**👮 {lv['agent']}** — `{lv['type']}`  \n📅 Período: **{lv['start']}** até **{lv['end']}**")
-            if st.session_state.is_admin and c2.button("🗑️ Remover", key=f"del_lv_{lv['id']}"):
-                db["leaves"].pop(idx)
+        if db["leaves"]:
+            sel_lv_ids = [lv["id"] for lv in db["leaves"] if st.session_state.get(f"chk_lv_{lv['id']}", False)]
+            lb1, lb2, lb3, _ = st.columns([1.4, 1.4, 2.0, 2.2])
+            if lb1.button("☑️ Selecionar Todos", key="btn_lv_sel_all", use_container_width=True):
+                for lv in db["leaves"]:
+                    st.session_state[f"chk_lv_{lv['id']}"] = True
+                st.rerun()
+            if lb2.button("☐ Limpar Seleção", key="btn_lv_sel_none", use_container_width=True):
+                for lv in db["leaves"]:
+                    st.session_state[f"chk_lv_{lv['id']}"] = False
+                st.rerun()
+            if lb3.button(
+                f"🗑️ Excluir Selecionados ({len(sel_lv_ids)})",
+                key="btn_lv_del_batch",
+                type="primary" if sel_lv_ids else "secondary",
+                disabled=(len(sel_lv_ids) == 0),
+                use_container_width=True
+            ):
+                ids_set = set(sel_lv_ids)
+                db["leaves"] = [lv for lv in db["leaves"] if lv["id"] not in ids_set]
+                for lid in ids_set:
+                    st.session_state.pop(f"chk_lv_{lid}", None)
                 save_data()
                 st.rerun()
+
+    for lv in db["leaves"]:
+        with st.container(border=True):
+            if st.session_state.is_admin:
+                c0, c1, c2 = st.columns([0.4, 5, 1])
+                c0.checkbox("Sel", key=f"chk_lv_{lv['id']}", label_visibility="collapsed")
+                c1.markdown(f"**👮 {lv['agent']}** — `{lv['type']}`  \n📅 Período: **{lv['start']}** até **{lv['end']}**")
+                if c2.button("🗑️ Remover", key=f"del_lv_{lv['id']}"):
+                    db["leaves"] = [x for x in db["leaves"] if x["id"] != lv["id"]]
+                    st.session_state.pop(f"chk_lv_{lv['id']}", None)
+                    save_data()
+                    st.rerun()
+            else:
+                st.markdown(f"**👮 {lv['agent']}** — `{lv['type']}`  \n📅 Período: **{lv['start']}** até **{lv['end']}**")
 
 # ==============================================================================
 # ABA 5: MURAL DE AVISOS
 # ==============================================================================
-with tabs[4]:
+elif st.session_state.active_tab == "avisos":
     if st.session_state.is_admin:
         with st.form("form_notice", clear_on_submit=True):
             st.subheader("📢 Publicar Comunicado ou Ordem de Serviço")
@@ -1980,13 +2202,44 @@ with tabs[4]:
                     save_data()
                     st.rerun()
 
-    for idx, n in enumerate(db["notices"]):
-        with st.container(border=True):
-            nc1, nc2 = st.columns([5, 1])
-            badge_icon = "🔴" if n["priority"] == "Urgente" else ("🟡" if n["priority"] == "Importante" else "🔵")
-            nc1.markdown(f"#### {badge_icon} [{n['priority']}] {n['title']}  \n*{n['date']}*")
-            nc1.write(n["body"])
-            if st.session_state.is_admin and nc2.button("🗑️ Excluir", key=f"del_nt_{n['id']}"):
-                db["notices"].pop(idx)
+        if db["notices"]:
+            sel_nt_ids = [n["id"] for n in db["notices"] if st.session_state.get(f"chk_nt_{n['id']}", False)]
+            nb1, nb2, nb3, _ = st.columns([1.4, 1.4, 2.0, 2.2])
+            if nb1.button("☑️ Selecionar Todos", key="btn_nt_sel_all", use_container_width=True):
+                for n in db["notices"]:
+                    st.session_state[f"chk_nt_{n['id']}"] = True
+                st.rerun()
+            if nb2.button("☐ Limpar Seleção", key="btn_nt_sel_none", use_container_width=True):
+                for n in db["notices"]:
+                    st.session_state[f"chk_nt_{n['id']}"] = False
+                st.rerun()
+            if nb3.button(
+                f"🗑️ Excluir Selecionados ({len(sel_nt_ids)})",
+                key="btn_nt_del_batch",
+                type="primary" if sel_nt_ids else "secondary",
+                disabled=(len(sel_nt_ids) == 0),
+                use_container_width=True
+            ):
+                ids_set = set(sel_nt_ids)
+                db["notices"] = [n for n in db["notices"] if n["id"] not in ids_set]
+                for nid in ids_set:
+                    st.session_state.pop(f"chk_nt_{nid}", None)
                 save_data()
                 st.rerun()
+
+    for n in db["notices"]:
+        with st.container(border=True):
+            badge_icon = "🔴" if n["priority"] == "Urgente" else ("🟡" if n["priority"] == "Importante" else "🔵")
+            if st.session_state.is_admin:
+                nc0, nc1, nc2 = st.columns([0.4, 5, 1])
+                nc0.checkbox("Sel", key=f"chk_nt_{n['id']}", label_visibility="collapsed")
+                nc1.markdown(f"#### {badge_icon} [{n['priority']}] {n['title']}  \n*{n['date']}*")
+                nc1.write(n["body"])
+                if nc2.button("🗑️ Excluir", key=f"del_nt_{n['id']}"):
+                    db["notices"] = [x for x in db["notices"] if x["id"] != n["id"]]
+                    st.session_state.pop(f"chk_nt_{n['id']}", None)
+                    save_data()
+                    st.rerun()
+            else:
+                st.markdown(f"#### {badge_icon} [{n['priority']}] {n['title']}  \n*{n['date']}*")
+                st.write(n["body"])
