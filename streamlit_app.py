@@ -67,6 +67,16 @@ FIXED_ONLY_POST_CATEGORIES = {
 
 TEAM_OPTIONS = ["A definir", "Alfa", "Bravo"]
 SHIFT_OPTIONS = ["A definir", "Diurno", "Noturno"]
+CNH_OPTIONS = ["Não dirige", "A", "B", "AB", "C", "D", "AD", "E"]
+VEHICLE_SKILL_OPTIONS = ["Nenhum", "Viatura (4 Rodas)", "Motocicleta", "Ambos"]
+HEALTH_OPTIONS = [
+    "Sem restrição",
+    "Restrição Leve (Baixo Esforço)",
+    "Restrição Moderada (Posto Fixo/Admin)"
+]
+STATUS_OPTIONS = ["Ativo", "Férias", "Afastado", "Curso", "Inativo"]
+AVAIL_OPTIONS = ["Disponível para trabalho", "Sem expediente", "Não selecionar"]
+CRIT_OPTIONS = ["Leve", "Moderado", "Alto"]
 CRIT_PRIORITY = {"Alto": 0, "Moderado": 1, "Leve": 2}
 
 # ==============================================================================
@@ -215,7 +225,6 @@ GSHEETS_SCOPES = [
 ]
 
 def _read_secrets_config():
-    """Lê SPREADSHEET_URL e credenciais (aceita GCP_JSON ou tabela [gcp_service_account])."""
     try:
         secrets_keys = list(st.secrets.keys())
     except Exception as e:
@@ -251,7 +260,6 @@ def _read_secrets_config():
     return url, creds_dict, None
 
 def get_gsheet_worksheet(force_reconnect=False):
-    """Obtém a aba Dados_Sistema sem cachear falhas e registra o diagnóstico exato."""
     if not force_reconnect and st.session_state.get("_gsheet_ws") is not None:
         return st.session_state["_gsheet_ws"]
 
@@ -288,7 +296,6 @@ def save_data(data_override=None, force_reconnect=False):
     payload = data_override if data_override is not None else st.session_state.db
     raw_str = json.dumps(payload, ensure_ascii=False)
 
-    # 1. Tenta gravar no Google Sheets
     ws = get_gsheet_worksheet(force_reconnect=force_reconnect)
     if ws is not None:
         try:
@@ -311,7 +318,6 @@ def save_data(data_override=None, force_reconnect=False):
             st.session_state["gsheet_error"] = f"Erro ao gravar no Sheets ({type(e).__name__}): {e}"
             st.error(f"Falha ao gravar no Google Sheets: {e}")
 
-    # 2. Fallback local
     st.session_state.storage_mode = "⚠️ Modo Local (Sheets não gravou)"
     try:
         with open(DATA_FILE, "w", encoding="utf-8") as f:
@@ -1068,7 +1074,6 @@ with col_actions:
                     save_data()
                     st.rerun()
 
-# Aviso imediato para o Admin se o Sheets estiver desconectado
 if st.session_state.is_admin and st.session_state.get("gsheet_error"):
     st.error(f"⚠️ **Google Sheets desconectado — clique em `⚠️ Sheets` no topo para reconectar:** {st.session_state['gsheet_error']}")
 
@@ -1132,7 +1137,6 @@ if st.session_state.active_tab == "escala":
                             save_data()
                             st.rerun()
 
-    # Faixa de Escalas Mensais Salvas
     saved_months = db.get("savedMonths", {})
     if saved_months:
         sm_keys = sorted(saved_months.keys())
@@ -1158,15 +1162,13 @@ if st.session_state.active_tab == "escala":
                 save_data()
                 st.rerun()
 
-    # Aviso de agentes importados via .txt aguardando definição de Guarnição/Turno na Escala
     unassigned_agents = [
         s for s in db["staff"]
         if s["status"] == "Ativo" and (s.get("team") not in ("Alfa", "Bravo") or s.get("shift") not in ("Diurno", "Noturno"))
     ]
     if st.session_state.is_admin and unassigned_agents:
-        st.info(f"📋 **{len(unassigned_agents)} agente(s) importado(s)** ainda sem Guarnição/Turno definido. Use o botão **📋 Definir Equipe/Turno na Escala** abaixo para alocá-los antes de formular a escala.")
+        st.info(f"📋 **{len(unassigned_agents)} agente(s) importado(s)** ainda sem Guarnição/Turno definido. Use o botão **📋 Definir Equipe/Turno** abaixo para alocá-los antes de formular a escala.")
 
-    # Painel de Filtros Operacionais
     with st.container(border=True):
         f1, f2, f3, f4, f5, f6 = st.columns(6)
         with f1:
@@ -1279,7 +1281,6 @@ if st.session_state.active_tab == "escala":
                 continue
         filtered_days.append(d)
 
-    # BARRA 1: VISUALIZAÇÃO, FORMULAR ESCALA, REFORMULAR FALTA E IMPRIMIR A4
     tb1, tb2, tb3, tb4 = st.columns([1.4, 1.8, 2.3, 1.3])
     with tb1:
         view_mode = st.radio("Visualização", ["🖥️ Tabela (PC)", "📱 Cards (Mobile)"], horizontal=True, label_visibility="collapsed", key="escala_view_radio")
@@ -1385,7 +1386,6 @@ if st.session_state.active_tab == "escala":
     if st.session_state.get("last_reform_msg"):
         st.success(f"✅ {st.session_state.pop('last_reform_msg')}")
 
-    # BARRA 2 (ADMIN): DEFINIR EQUIPE/TURNO NA ESCALA, ÚLTIMA HORA, EDITAR/MOVER E FIXAR
     if st.session_state.is_admin:
         ad0, ad1, ad2, ad3 = st.columns([1.8, 1.6, 1.6, 1.2])
         with ad0:
@@ -1502,7 +1502,6 @@ if st.session_state.active_tab == "escala":
                 save_data()
                 st.toast("Escala mensal fixada!", icon="🔒")
 
-    # QUADRO INTERATIVO DE ARRASTAR E SOLTAR (DRAG & DROP)
     if st.session_state.is_admin:
         with st.expander("✋ Quadro Interativo: Arrastar e Soltar Agentes entre Postos (Drag & Drop)", expanded=False):
             if not HAS_SORTABLES:
@@ -1543,7 +1542,6 @@ if st.session_state.active_tab == "escala":
                     st.session_state.last_reform_msg = f"Distribuição do dia {dd_day['dd']}/{dd_day['mm']} ({dd_shift}) atualizada!"
                     st.rerun()
 
-    # RENDERIZAÇÃO PRINCIPAL DA ESCALA
     if not filtered_days:
         st.warning("Nenhum dia ou plantão encontrado para os filtros aplicados.")
     elif "Tabela" in view_mode:
@@ -1709,7 +1707,7 @@ elif st.session_state.active_tab == "efetivo":
         st.success(st.session_state.pop("efetivo_feedback"))
 
     if st.session_state.is_admin:
-        c_act1, c_act2, c_act3 = st.columns([1.8, 1.8, 2.4])
+        c_act1, c_act2, _ = st.columns([1.8, 1.8, 2.4])
         with c_act1:
             if st.button("⚖️ Auto-Alocar Restritos em Nível Leve", key="btn_auto_health", use_container_width=True):
                 leve_posts = [p for p in db["posts"] if p["criticality"] == "Leve" and p["availability"] == "Disponível para trabalho"]
@@ -1729,7 +1727,6 @@ elif st.session_state.active_tab == "efetivo":
                     st.session_state.efetivo_feedback = f"{moved} servidor(es) com limitação de saúde realocado(s) para postos de patrulhamento Leve!"
                     st.rerun()
 
-        # UPLOAD .TXT SIMPLIFICADO — APENAS OS NOMES
         with c_act2:
             with st.popover("📄 Importar Lista (.txt)", use_container_width=True):
                 st.markdown("**📄 Importar Nomes (.txt)**")
@@ -1814,13 +1811,13 @@ elif st.session_state.active_tab == "efetivo":
                 s_lunch = fc7.text_input("🍽️ Intervalo Almoço", value="12:00 às 13:00", key="fs_lunch")
                 post_opts_form = [{"id": "", "name": "— A definir —", "criticality": ""}] + db["posts"]
                 s_post = fc8.selectbox("Posto / Viatura Base", post_opts_form, format_func=lambda x: f"{x['name']} ({x['criticality']})" if x["id"] else x["name"], key="fs_post")
-                s_status = fc9.selectbox("Status *", ["Ativo", "Férias", "Afastado", "Curso", "Inativo"], key="fs_status")
+                s_status = fc9.selectbox("Status *", STATUS_OPTIONS, key="fs_status")
 
                 st.markdown("**🚗 Motorista, 🎖️ Qualidade / Setor Fixo e 🩺 Particularidades de Saúde**")
                 fd1, fd2, fd3, fd4 = st.columns(4)
                 s_driver = fd1.checkbox("🚗 Possível Motorista (Habilitado)", key="fs_driver")
-                s_cnh = fd2.selectbox("Categoria CNH", ["Não dirige", "A", "B", "AB", "C", "D", "AD", "E"], key="fs_cnh")
-                s_vskill = fd3.selectbox("Conduz", ["Nenhum", "Viatura (4 Rodas)", "Motocicleta", "Ambos"], key="fs_vskill")
+                s_cnh = fd2.selectbox("Categoria CNH", CNH_OPTIONS, key="fs_cnh")
+                s_vskill = fd3.selectbox("Conduz", VEHICLE_SKILL_OPTIONS, key="fs_vskill")
                 s_fixed_role = fd4.selectbox(
                     "Qualidade / Fixação Operacional",
                     FIXED_ROLE_OPTIONS,
@@ -1829,11 +1826,7 @@ elif st.session_state.active_tab == "efetivo":
                 )
 
                 fh1, fh2 = st.columns([1.5, 2.5])
-                s_health = fh1.selectbox("Limitação de Saúde / Esforço Físico", [
-                    "Sem restrição",
-                    "Restrição Leve (Baixo Esforço)",
-                    "Restrição Moderada (Posto Fixo/Admin)"
-                ], key="fs_health")
+                s_health = fh1.selectbox("Limitação de Saúde / Esforço Físico", HEALTH_OPTIONS, key="fs_health")
                 s_hnotes = fh2.text_input("Particularidades / Observação Médica (Restrito ao Subcomando)", placeholder="Ex: Evitar esforço físico intenso, manter em área Leve", key="fs_hnotes")
 
                 if st.form_submit_button("💾 Cadastrar Servidor", type="primary"):
@@ -1877,7 +1870,6 @@ elif st.session_state.active_tab == "efetivo":
         key="stf_profile_sel"
     )
 
-    # Filtra servidores visíveis
     filtered_staff = []
     for s in db["staff"]:
         f_role = get_agent_fixed_role(s)
@@ -1893,7 +1885,6 @@ elif st.session_state.active_tab == "efetivo":
         if staff_profile_filter in FIXED_ROLE_META and staff_profile_filter != ROTATIVE_ROLE and f_role != staff_profile_filter: continue
         filtered_staff.append(s)
 
-    # BARRA DE SELEÇÃO MÚLTIPLA E EXCLUSÃO EM LOTE (EFETIVO)
     if st.session_state.is_admin and filtered_staff:
         selected_staff_ids = [s["id"] for s in db["staff"] if st.session_state.get(f"chk_stf_{s['id']}", False)]
         b_sel1, b_sel2, b_sel3, _ = st.columns([1.5, 1.5, 2.0, 2.0])
@@ -1928,14 +1919,15 @@ elif st.session_state.active_tab == "efetivo":
         curr_p = post_map.get(s["postId"])
         with st.container(border=True):
             if st.session_state.is_admin:
-                sc_chk, sc1, sc2, sc3, sc4, sc5, sc6 = st.columns([0.4, 1.9, 1.0, 1.1, 1.8, 1.2, 0.7])
+                sc_chk, sc1, sc2, sc3, sc4, sc5, sc6 = st.columns([0.35, 2.2, 0.9, 1.25, 1.65, 0.95, 1.0])
                 sc_chk.checkbox("Selecionar", key=f"chk_stf_{s['id']}", label_visibility="collapsed")
             else:
-                sc1, sc2, sc3, sc4, sc5 = st.columns([2.1, 1.0, 1.2, 1.9, 1.3])
+                sc1, sc2, sc3, sc4, sc5 = st.columns([2.4, 0.95, 1.3, 1.75, 1.0])
 
             flags_line = []
             if s.get("isDriver"):
-                flags_line.append(f"🚗 Motorista (CNH {s.get('cnhCategory','B')})")
+                v_txt = f" • {s.get('vehicleSkill')}" if s.get("vehicleSkill") not in ("", "Nenhum", None) else ""
+                flags_line.append(f"🚗 Motorista (CNH {s.get('cnhCategory','B')}{v_txt})")
             if f_role != ROTATIVE_ROLE:
                 flags_line.append(f"{FIXED_ROLE_META[f_role]['icon']} **{f_role}**")
             else:
@@ -1947,78 +1939,110 @@ elif st.session_state.active_tab == "efetivo":
             if st.session_state.is_admin and s.get("healthNotes"):
                 sc1.caption(f"📋 Particularidade (Admin): {s['healthNotes']}")
 
-            if st.session_state.is_admin:
-                tm_idx = TEAM_OPTIONS.index(s["team"]) if s["team"] in TEAM_OPTIONS else 0
-                sh_idx = SHIFT_OPTIONS.index(s["shift"]) if s["shift"] in SHIFT_OPTIONS else 0
-                n_team = sc2.selectbox("Equipe", TEAM_OPTIONS, index=tm_idx, key=f"tm_{s['id']}")
-                n_shift = sc3.selectbox("Turno", SHIFT_OPTIONS, index=sh_idx, key=f"sh_{s['id']}")
-                curr_p_idx = p_ids.index(s["postId"]) if s["postId"] in p_ids else 0
-                n_post = sc4.selectbox(
-                    "Posto / Viatura Base",
-                    p_ids,
-                    index=curr_p_idx,
-                    format_func=lambda pid: f"{post_map[pid]['name']} ({post_map[pid]['criticality']})" if pid in post_map else "— A definir —",
-                    key=f"ps_{s['id']}"
-                )
-                st_opts = ["Ativo", "Férias", "Afastado", "Curso", "Inativo"]
-                n_status = sc5.selectbox("Status", st_opts, index=st_opts.index(s["status"]) if s["status"] in st_opts else 0, key=f"st_{s['id']}")
+            team_icon = "🛡️" if s["team"] == "Alfa" else ("⚔️" if s["team"] == "Bravo" else "📋")
+            sc2.markdown(f"**Equipe**  \n{team_icon} {s['team']}")
+            sh_lbl = "☀️ Diurno" if s["shift"] == "Diurno" else ("🌙 Noturno" if s["shift"] == "Noturno" else "📋 A definir")
+            sc3.markdown(f"**{sh_lbl}**  \n🕒 `{s.get('hours','A definir')}`  \n🍽️ `{s.get('lunch','A definir')}`")
+            sc4.markdown(f"**Posto Base**  \n🚓 {curr_p['name'] if curr_p else '— A definir —'}")
+            st_icon = "🟢" if s["status"] == "Ativo" else ("🏖️" if s["status"] == "Férias" else "🔴")
+            sc5.markdown(f"**Status**  \n{st_icon} {s['status']}")
 
+            # BOTÃO SIMPLES E SUGESTIVO DE EDIÇÃO COMPLETA DO SERVIDOR
+            if st.session_state.is_admin:
                 with sc6:
-                    with st.popover("⚙️"):
-                        e_war = st.text_input("Nome de Guerra", value=s["warName"], key=f"ewar_{s['id']}")
-                        e_full = st.text_input("Nome Completo", value=s.get("fullName", ""), key=f"efull_{s['id']}")
-                        e_drv = st.checkbox("🚗 Motorista", value=s.get("isDriver", False), key=f"drv_{s['id']}")
-                        cnh_opts = ["Não dirige", "A", "B", "AB", "C", "D", "AD", "E"]
-                        e_cnh = st.selectbox("CNH", cnh_opts, index=cnh_opts.index(s.get("cnhCategory", "Não dirige")) if s.get("cnhCategory") in cnh_opts else 0, key=f"cnh_{s['id']}")
-                        e_frole = st.selectbox(
-                            "Qualidade / Setor Fixo",
-                            FIXED_ROLE_OPTIONS,
-                            index=FIXED_ROLE_OPTIONS.index(f_role) if f_role in FIXED_ROLE_OPTIONS else 0,
-                            format_func=lambda r: f"{FIXED_ROLE_META[r]['icon']} {r}",
-                            key=f"frole_{s['id']}"
-                        )
-                        h_opts = ["Sem restrição", "Restrição Leve (Baixo Esforço)", "Restrição Moderada (Posto Fixo/Admin)"]
-                        e_hlth = st.selectbox("Restrição Saúde", h_opts, index=h_opts.index(s.get("healthRestriction", "Sem restrição")) if s.get("healthRestriction") in h_opts else 0, key=f"hlth_{s['id']}")
-                        e_hnt = st.text_input("Particularidade Saúde", value=s.get("healthNotes", ""), key=f"hnt_{s['id']}")
-                        e_hr = st.text_input("🕒 Horário Plantão", value=s.get("hours", "07:00 às 19:00"), key=f"ehr_{s['id']}")
-                        e_ln = st.text_input("🍽️ Almoço", value=s.get("lunch", "12:00 às 13:00"), key=f"eln_{s['id']}")
-                        if st.button("Salvar Detalhes", key=f"svdet_{s['id']}", type="primary", use_container_width=True):
-                            s["warName"] = e_war.strip() or s["warName"]
-                            s["fullName"] = e_full.strip()
-                            s["isDriver"] = e_drv
-                            s["cnhCategory"] = e_cnh
-                            s["fixedRole"] = e_frole
-                            s["fixedTraffic"] = (e_frole == "Fixo Trânsito")
-                            s["healthRestriction"] = e_hlth
-                            s["healthNotes"] = e_hnt.strip()
-                            s["hours"] = e_hr.strip()
-                            s["lunch"] = e_ln.strip()
-                            save_data()
-                            st.rerun()
+                    with st.popover("✏️ Editar", use_container_width=True):
+                        st.markdown(f"**✏️ Editar Servidor — {s['warName']}**")
+                        with st.form(key=f"form_edit_stf_{s['id']}"):
+                            ec1, ec2 = st.columns(2)
+                            e_re = ec1.text_input("Matrícula / RE *", value=s.get("re", ""), key=f"ef_re_{s['id']}")
+                            e_war = ec2.text_input("Nome de Guerra *", value=s.get("warName", ""), key=f"ef_war_{s['id']}")
+                            e_full = st.text_input("Nome Completo", value=s.get("fullName", ""), key=f"ef_full_{s['id']}")
+
+                            ec3, ec4, ec5 = st.columns(3)
+                            tm_idx = TEAM_OPTIONS.index(s["team"]) if s["team"] in TEAM_OPTIONS else 0
+                            sh_idx = SHIFT_OPTIONS.index(s["shift"]) if s["shift"] in SHIFT_OPTIONS else 0
+                            st_idx = STATUS_OPTIONS.index(s["status"]) if s["status"] in STATUS_OPTIONS else 0
+                            e_team = ec3.selectbox("Guarnição", TEAM_OPTIONS, index=tm_idx, key=f"ef_tm_{s['id']}")
+                            e_shift = ec4.selectbox("Turno", SHIFT_OPTIONS, index=sh_idx, key=f"ef_sh_{s['id']}")
+                            e_status = ec5.selectbox("Status", STATUS_OPTIONS, index=st_idx, key=f"ef_st_{s['id']}")
+
+                            ec6, ec7 = st.columns(2)
+                            e_hr = ec6.text_input("🕒 Horário do Plantão", value=s.get("hours", "A definir"), key=f"ef_hr_{s['id']}")
+                            e_ln = ec7.text_input("🍽️ Intervalo Almoço", value=s.get("lunch", "A definir"), key=f"ef_ln_{s['id']}")
+
+                            curr_p_idx = p_ids.index(s["postId"]) if s["postId"] in p_ids else 0
+                            e_post = st.selectbox(
+                                "Posto / Viatura Base",
+                                p_ids,
+                                index=curr_p_idx,
+                                format_func=lambda pid: f"{post_map[pid]['name']} ({post_map[pid]['criticality']})" if pid in post_map else "— A definir —",
+                                key=f"ef_ps_{s['id']}"
+                            )
+                            e_frole = st.selectbox(
+                                "Qualidade / Setor Fixo",
+                                FIXED_ROLE_OPTIONS,
+                                index=FIXED_ROLE_OPTIONS.index(f_role) if f_role in FIXED_ROLE_OPTIONS else 0,
+                                format_func=lambda r: f"{FIXED_ROLE_META[r]['icon']} {r}",
+                                key=f"ef_fr_{s['id']}"
+                            )
+
+                            ec8, ec9, ec10 = st.columns(3)
+                            e_drv = ec8.checkbox("🚗 Motorista", value=s.get("isDriver", False), key=f"ef_drv_{s['id']}")
+                            cnh_idx = CNH_OPTIONS.index(s.get("cnhCategory", "Não dirige")) if s.get("cnhCategory") in CNH_OPTIONS else 0
+                            vsk_idx = VEHICLE_SKILL_OPTIONS.index(s.get("vehicleSkill", "Nenhum")) if s.get("vehicleSkill") in VEHICLE_SKILL_OPTIONS else 0
+                            e_cnh = ec9.selectbox("CNH", CNH_OPTIONS, index=cnh_idx, key=f"ef_cnh_{s['id']}")
+                            e_vsk = ec10.selectbox("Conduz", VEHICLE_SKILL_OPTIONS, index=vsk_idx, key=f"ef_vsk_{s['id']}")
+
+                            hlth_idx = HEALTH_OPTIONS.index(s.get("healthRestriction", "Sem restrição")) if s.get("healthRestriction") in HEALTH_OPTIONS else 0
+                            e_hlth = st.selectbox("Limitação de Saúde", HEALTH_OPTIONS, index=hlth_idx, key=f"ef_hlth_{s['id']}")
+                            e_hnt = st.text_input("Particularidade / Observação Médica", value=s.get("healthNotes", ""), key=f"ef_hnt_{s['id']}")
+
+                            if st.form_submit_button("💾 Salvar Alterações", type="primary", use_container_width=True):
+                                new_war = e_war.strip() or s["warName"]
+                                new_hr = e_hr.strip()
+                                new_ln = e_ln.strip()
+                                if e_shift == "Diurno" and new_hr in ("", "A definir"):
+                                    new_hr = "07:00 às 19:00"
+                                elif e_shift == "Noturno" and new_hr in ("", "A definir"):
+                                    new_hr = "19:00 às 07:00"
+                                if e_shift == "Diurno" and new_ln in ("", "A definir"):
+                                    new_ln = "12:00 às 13:00"
+                                elif e_shift == "Noturno" and new_ln in ("", "A definir"):
+                                    new_ln = "23:00 às 00:00"
+
+                                s["re"] = e_re.strip() or s["re"]
+                                s["warName"] = new_war
+                                s["fullName"] = e_full.strip()
+                                s["team"] = e_team
+                                s["shift"] = e_shift
+                                s["status"] = e_status
+                                s["hours"] = new_hr or "A definir"
+                                s["lunch"] = new_ln or "A definir"
+                                s["postId"] = e_post
+                                s["fixedRole"] = e_frole
+                                s["fixedTraffic"] = (e_frole == "Fixo Trânsito")
+                                s["isDriver"] = e_drv
+                                s["cnhCategory"] = e_cnh
+                                s["vehicleSkill"] = e_vsk
+                                s["healthRestriction"] = e_hlth
+                                s["healthNotes"] = e_hnt.strip()
+
+                                # Atualiza o nome nas escalas já salvas caso o Nome de Guerra tenha sido alterado
+                                for slot_list in db.get("scheduleOverrides", {}).values():
+                                    for entry in slot_list:
+                                        if entry.get("id") == s["id"]:
+                                            entry["name"] = new_war
+
+                                save_data()
+                                st.session_state.efetivo_feedback = f"Alterações de **{new_war}** salvas!"
+                                st.rerun()
+
                         if st.button("🗑️ Excluir Servidor", key=f"del_s_{s['id']}", use_container_width=True):
                             db["staff"] = [x for x in db["staff"] if x["id"] != s["id"]]
                             st.session_state.pop(f"chk_stf_{s['id']}", None)
                             save_data()
+                            st.session_state.efetivo_feedback = f"Servidor **{s['warName']}** excluído."
                             st.rerun()
-
-                if (n_team != s["team"]) or (n_shift != s["shift"]) or (n_post != s["postId"]) or (n_status != s["status"]):
-                    s["team"] = n_team
-                    if n_shift != s["shift"]:
-                        s["shift"] = n_shift
-                        if n_shift == "Diurno":
-                            s["hours"], s["lunch"] = "07:00 às 19:00", "12:00 às 13:00"
-                        elif n_shift == "Noturno":
-                            s["hours"], s["lunch"] = "19:00 às 07:00", "23:00 às 00:00"
-                    s["postId"] = n_post
-                    s["status"] = n_status
-                    save_data()
-                    st.rerun()
-            else:
-                sc2.markdown(f"🛡️ **{s['team']}**")
-                sh_lbl = "☀️ Diurno" if s["shift"] == "Diurno" else ("🌙 Noturno" if s["shift"] == "Noturno" else "📋 A definir")
-                sc3.markdown(f"{sh_lbl}  \n`{s.get('hours')}`")
-                sc4.markdown(f"🚓 {curr_p['name'] if curr_p else '— A definir —'}  \n🍽️ `{s.get('lunch')}`")
-                sc5.markdown(f"{'🟢 Ativo' if s['status']=='Ativo' else '🔴 ' + s['status']}")
 
 # ==============================================================================
 # ABA 3: POSTOS, VIATURAS & SETORES FIXOS
@@ -2035,8 +2059,8 @@ elif st.session_state.active_tab == "postos":
                 p_sec = pc2.text_input("Regional / Setor *", placeholder="Ex: Regional Veneza", key="fp_sec")
                 p_cat = pc3.selectbox("Categoria *", POST_CATEGORIES, key="fp_cat")
                 pc4, pc5, pc6 = st.columns(3)
-                p_av = pc4.selectbox("Disponibilidade *", ["Disponível para trabalho", "Sem expediente", "Não selecionar"], key="fp_av")
-                p_cr = pc5.selectbox("Criticidade / Patrulhamento *", ["Leve", "Moderado", "Alto"], key="fp_cr")
+                p_av = pc4.selectbox("Disponibilidade *", AVAIL_OPTIONS, key="fp_av")
+                p_cr = pc5.selectbox("Criticidade / Patrulhamento *", CRIT_OPTIONS, key="fp_cr")
                 p_drv = pc6.checkbox("🚗 Exige Motorista Habilitado na Viatura", value=True, key="fp_drv")
                 if st.form_submit_button("💾 Salvar Posto / Viatura", type="primary"):
                     if p_name.strip():
@@ -2053,7 +2077,6 @@ elif st.session_state.active_tab == "postos":
                         st.session_state.postos_feedback = f"Posto '{p_name.strip()}' adicionado!"
                         st.rerun()
 
-        # Barra de exclusão múltipla de postos
         sel_post_ids = [p["id"] for p in db["posts"] if st.session_state.get(f"chk_post_{p['id']}", False)]
         pb1, pb2, pb3, _ = st.columns([1.4, 1.4, 2.0, 2.2])
         if pb1.button("☑️ Selecionar Todos", key="btn_post_sel_all", use_container_width=True):
@@ -2088,33 +2111,53 @@ elif st.session_state.active_tab == "postos":
                 top_l.markdown(f"#### {icon_p} {p['name']}")
                 if st.session_state.is_admin:
                     top_r.checkbox("Sel", key=f"chk_post_{p['id']}", label_visibility="collapsed")
-                st.caption(f"📍 {p['sector']} • **{p.get('category', 'Posto')}**")
-                assigned_active = [s for s in db["staff"] if s["status"] == "Ativo" and s["postId"] == p["id"]]
-                st.markdown(f"Efetivo base vinculado: **{len(assigned_active)}** (`🚗 Motoristas: {sum(1 for a in assigned_active if a.get('isDriver'))}`)")
 
+                st.caption(f"📍 {p.get('sector', 'Sem setor')} • **{p.get('category', 'Posto')}**")
+                avail_ic = "🟢" if p["availability"] == "Disponível para trabalho" else ("🟡" if p["availability"] == "Sem expediente" else "🔴")
+                crit_ic = "🔴" if p["criticality"] == "Alto" else ("🟡" if p["criticality"] == "Moderado" else "🟢")
+                drv_txt = "🚗 Exige Motorista" if p.get("requiresDriver") else "🏢 Sem exigência de motorista"
+                assigned_active = [s for s in db["staff"] if s["status"] == "Ativo" and s["postId"] == p["id"]]
+
+                st.markdown(
+                    f"{avail_ic} **{p['availability']}**  \n"
+                    f"{crit_ic} Patrulhamento: **{p['criticality']}**  \n"
+                    f"{drv_txt} • Efetivo base: **{len(assigned_active)}** (`🚗 {sum(1 for a in assigned_active if a.get('isDriver'))}`)"
+                )
+
+                # BOTÃO SIMPLES E SUGESTIVO DE EDIÇÃO COMPLETA DO POSTO
                 if st.session_state.is_admin:
-                    curr_cat = p.get("category", "Patrulhamento Motorizado")
-                    cat_idx = POST_CATEGORIES.index(curr_cat) if curr_cat in POST_CATEGORIES else 0
-                    av_opts = ["Disponível para trabalho", "Sem expediente", "Não selecionar"]
-                    cr_opts = ["Leve", "Moderado", "Alto"]
-                    n_cat = st.selectbox("Categoria", POST_CATEGORIES, index=cat_idx, key=f"pcat_{p['id']}")
-                    n_av = st.selectbox("Disponibilidade", av_opts, index=av_opts.index(p["availability"]), key=f"pav_{p['id']}")
-                    n_cr = st.selectbox("Nível Patrulhamento / Criticidade", cr_opts, index=cr_opts.index(p["criticality"]), key=f"pcr_{p['id']}")
-                    n_req = st.checkbox("Exige Motorista", value=p.get("requiresDriver", False), key=f"prq_{p['id']}")
-                    if n_cat != curr_cat or n_av != p["availability"] or n_cr != p["criticality"] or n_req != p.get("requiresDriver", False):
-                        p["category"] = n_cat
-                        p["availability"] = n_av
-                        p["criticality"] = n_cr
-                        p["requiresDriver"] = n_req
-                        save_data()
-                        st.rerun()
-                    if st.button("🗑️ Excluir Posto", key=f"del_p_{p['id']}"):
-                        db["posts"] = [x for x in db["posts"] if x["id"] != p["id"]]
-                        st.session_state.pop(f"chk_post_{p['id']}", None)
-                        save_data()
-                        st.rerun()
-                else:
-                    st.markdown(f"**Disponibilidade:** {p['availability']}  \n**Criticidade:** {p['criticality']}")
+                    with st.popover("✏️ Editar", use_container_width=True):
+                        st.markdown(f"**✏️ Editar Posto — {p['name']}**")
+                        with st.form(key=f"form_edit_post_{p['id']}"):
+                            ep_name = st.text_input("Nome do Posto / Viatura *", value=p.get("name", ""), key=f"ep_name_{p['id']}")
+                            ep_sec = st.text_input("Regional / Setor", value=p.get("sector", ""), key=f"ep_sec_{p['id']}")
+                            curr_cat = p.get("category", "Patrulhamento Motorizado")
+                            cat_idx = POST_CATEGORIES.index(curr_cat) if curr_cat in POST_CATEGORIES else 0
+                            av_idx = AVAIL_OPTIONS.index(p["availability"]) if p["availability"] in AVAIL_OPTIONS else 0
+                            cr_idx = CRIT_OPTIONS.index(p["criticality"]) if p["criticality"] in CRIT_OPTIONS else 0
+                            ep_cat = st.selectbox("Categoria", POST_CATEGORIES, index=cat_idx, key=f"ep_cat_{p['id']}")
+                            ep_av = st.selectbox("Disponibilidade", AVAIL_OPTIONS, index=av_idx, key=f"ep_av_{p['id']}")
+                            ep_cr = st.selectbox("Nível Patrulhamento / Criticidade", CRIT_OPTIONS, index=cr_idx, key=f"ep_cr_{p['id']}")
+                            ep_drv = st.checkbox("🚗 Exige Motorista Habilitado na Viatura", value=p.get("requiresDriver", False), key=f"ep_drv_{p['id']}")
+
+                            if st.form_submit_button("💾 Salvar Alterações", type="primary", use_container_width=True):
+                                if ep_name.strip():
+                                    p["name"] = ep_name.strip()
+                                    p["sector"] = ep_sec.strip()
+                                    p["category"] = ep_cat
+                                    p["availability"] = ep_av
+                                    p["criticality"] = ep_cr
+                                    p["requiresDriver"] = ep_drv
+                                    save_data()
+                                    st.session_state.postos_feedback = f"Posto **{p['name']}** atualizado!"
+                                    st.rerun()
+
+                        if st.button("🗑️ Excluir Posto", key=f"del_p_{p['id']}", use_container_width=True):
+                            db["posts"] = [x for x in db["posts"] if x["id"] != p["id"]]
+                            st.session_state.pop(f"chk_post_{p['id']}", None)
+                            save_data()
+                            st.session_state.postos_feedback = f"Posto **{p['name']}** excluído."
+                            st.rerun()
 
 # ==============================================================================
 # ABA 4: FÉRIAS, FOLGAS & LICENÇAS
